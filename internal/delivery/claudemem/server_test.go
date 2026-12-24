@@ -755,7 +755,9 @@ func TestNotesAboutThePersonStayPrivate(t *testing.T) {
 		note("c", "PRIVATE furnace 2", session+`,"type":"emotional_signal"`),
 		note("d", "PRIVATE furnace 3", session+`,"type":"Sensitive"`),
 		note("e", "PRIVATE furnace 4", session),
-		note("e", "PRIVATE furnace 4", session+`,"type":"frustration"`))
+		note("e", "PRIVATE furnace 4", session+`,"type":"frustration"`),
+		// A model writes the type, and at times more than its name.
+		note("f", "PRIVATE furnace 5", session+`,"type":"decision</type> <type>sensitive"`))
 	h.fill()
 	shared := []string{"A furnace"}
 	equal(t, "list", shared, h.titles())

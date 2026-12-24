@@ -120,11 +120,12 @@ CREATE TABLE IF NOT EXISTS work_entry (
 
 -- Both views name their columns: replacing one fails when a new table column lands before display_name.
 -- The three types are how claude-mem marks a note about how its author felt, or one with something sensitive in it.
+-- A model writes the type, at times with more around the name.
 CREATE OR REPLACE VIEW feed AS
   SELECT o.id, o.user_id, o.doc_id, o.memory_session_id, o.project, o.project_key, o.merged_into_project,
     o.type, o.title, o.narrative, o.created_at, o.shared_at, o.search, m.display_name
   FROM observation o JOIN member m USING (user_id)
-  WHERE m.active AND o.shared_at IS NOT NULL AND o.type NOT IN ('frustration', 'emotional_signal', 'sensitive')
+  WHERE m.active AND o.shared_at IS NOT NULL AND o.type NOT LIKE ALL ('{%frustration%,%emotional_signal%,%sensitiv%}')
     AND EXISTS (SELECT 1 FROM share s WHERE s.user_id = o.user_id AND s.project_key IN (o.project_key, '*'));
 
 -- The notes teammates can read, written since $1, of one of the types $2 and with one of the files $3. Null matches
