@@ -1,0 +1,7 @@
+# Notes are private. Never commit real ones, not even as test data.
+/data/
+*.db
+*.db-*
+*.jsonl
+*.tsv
+.env
