@@ -23,6 +23,7 @@ import (
 
 	"github.com/mrsufgi/mindmaze/internal/config"
 	"github.com/mrsufgi/mindmaze/internal/delivery/claudemem"
+	"github.com/mrsufgi/mindmaze/internal/delivery/mcp"
 	"github.com/mrsufgi/mindmaze/internal/domain/memory"
 	"github.com/mrsufgi/mindmaze/internal/gateway/embedding"
 	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
@@ -122,8 +123,13 @@ func serve(ctx context.Context, cfg *config.Config, store *postgres.Store, team 
 	if err != nil {
 		return fmt.Errorf("listening: %w", err)
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/", claudemem.New(store, team, cfg.PublicURL, cfg.ProjectorSecret, log).Handler())
+	reader := mcp.New(store, log)
+	mux.Handle("/api/mcp", reader)
+	mux.Handle("/api/join", reader)
 	server := &http.Server{
-		Handler:           claudemem.New(store, team, cfg.PublicURL, cfg.ProjectorSecret, log).Handler(),
+		Handler:           mux,
 		ErrorLog:          zap.NewStdLog(log),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,

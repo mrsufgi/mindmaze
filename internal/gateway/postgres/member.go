@@ -18,14 +18,14 @@ func hashed(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Authenticate returns the member a token belongs to. The member may be in no team.
+// Authenticate returns the member a token belongs to. When supplied, memberID must match.
 func (s *Store) Authenticate(ctx context.Context, memberID, token string) (memory.Member, error) {
-	member := memory.Member{ID: memberID}
+	var member memory.Member
 	err := s.pool.QueryRow(ctx, `
-		SELECT display_name, role, COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) ORDER BY t.created_at, t.id)
+		SELECT user_id, display_name, role, COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) ORDER BY t.created_at, t.id)
 		FROM membership ms JOIN team t ON t.id = ms.team_id WHERE ms.user_id = member.user_id), '[]')
-		FROM member WHERE token_sha256 = $1 AND user_id = $2`,
-		hashed(token), memberID).Scan(&member.Name, &member.Role, &member.Teams)
+		FROM member WHERE token_sha256 = $1 AND ($2 = '' OR user_id = $2)`,
+		hashed(token), memberID).Scan(&member.ID, &member.Name, &member.Role, &member.Teams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return memory.Member{}, memory.ErrUnauthorized
 	}

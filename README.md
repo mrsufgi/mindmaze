@@ -31,10 +31,10 @@ In the sync service set `TOKEN_VERIFY_URL` to mindmaze's `/internal/verify` and 
 ```sh
 mindmaze serve
 mindmaze invite dana Dana owner   # prints a link that works once, for three days
-mindmaze add pottery dana         # creates a team and adds an invited member
-mindmaze remove pottery dana      # takes dana out of pottery, keeping the notes
-mindmaze open dana                # opens older notes for the company
-mindmaze open dana pottery        # opens older notes for pottery
+mindmaze open dana                # shares older notes of the projects dana shares with the company
+mindmaze add pottery dana omar    # puts people who were invited in the team pottery, and makes it when it is new
+mindmaze open dana pottery        # the same as open, with pottery
+mindmaze remove pottery dana      # takes dana out of pottery and keeps the notes. The last team ends with revoke
 mindmaze revoke dana              # ends the access and hides the notes
 ```
 
@@ -42,6 +42,38 @@ A person joins with `CMEM_PRO_ORIGIN=<PUBLIC_URL> npx claude-mem teambrain join 
 share with each team. An invite leads into the company. Use `teambrain share --team <id>` to share with another team.
 An agent searches all of its teams, and boards and memories can name one team. Nothing is shared before the author
 chooses. Notes of the types `frustration`, `emotional_signal` and `sensitive` are never shown to others.
+
+## Connect another agent over MCP
+
+An existing member can use their token directly. To redeem a new invite without claude-mem, send the part of its link
+after `#invite=`:
+
+```sh
+curl -X POST '<PUBLIC_URL>/api/join' \
+  -H 'Content-Type: application/json' \
+  -d '{"invite":"<invite>"}'
+```
+
+The reply holds `token` and `user_id`. An invite works once. Joining again ends the person's previous token, including
+the one used by claude-mem. The new token works until access is revoked or the person leaves every team, and works again
+when they are added to one. `mindmaze revoke` ends it for good.
+
+For Claude Code:
+
+```sh
+claude mcp add --transport http team-memory <PUBLIC_URL>/api/mcp --header "Authorization: Bearer <token>"
+```
+
+For Codex, set `MINDMAZE_TOKEN` to the token and add to `config.toml`:
+
+```toml
+[mcp_servers.team-memory]
+url = "<PUBLIC_URL>/api/mcp"
+bearer_token_env_var = "MINDMAZE_TOKEN"
+```
+
+The MCP server exposes the read-only tool `team_search`, with a query of up to 500 characters and an optional limit of
+1 to 50 notes (default 10). It searches all the member's teams.
 
 ## Ask it
 

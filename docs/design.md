@@ -1,7 +1,7 @@
 # Design
 
 mindmaze is the server a team's memory clients share notes through. Clients keep their own local memory. mindmaze
-stores what they choose to share and answers questions about it, per person.
+stores the notes they upload, shows teammates what the author chose to share, and answers questions about it, per person.
 
 ## Decisions
 
@@ -25,6 +25,7 @@ internal/domain/memory/       notes, people, sharing, how an answer reads. No da
 internal/gateway/postgres/    pgx, schema.sql, search.sql
 internal/gateway/embedding/   text to vector
 internal/delivery/claudemem/  the HTTP calls of the claude-mem client
+internal/delivery/mcp/        reading over MCP and redeeming an invite
 contract/                     the real claude-mem client against the real server
 ```
 
@@ -131,20 +132,23 @@ share       team, member, project, since           what a member shows a team, a
 ```
 
 - **Who reads a note.** A member reads a note when its author shares the note's project with a team both are in, and the
-  note was written after `since`. That is the only rule, and nothing about it is stored with the note. Sharing, taking
-  back and leaving a team change a few rows of `share`, however many notes there are.
+  note was written at `since` or later. Notes of the three private types are never shared. Nothing about this is stored
+  with the note: sharing, taking back and leaving a team change a few rows of `share`, however many notes there are.
+  Leaving the last team deletes the notes.
 - **Taking back.** A project that is shared again starts at that moment, so what was taken back stays private. Sharing
   older notes moves `since` back.
 - **Moving a note.** A note is read by whoever reads the project it is in now. Moving it to a private project hides it.
-- **One way to read.** Every read names the teams it is for: `feed(teams)` replaces the view, so a query cannot forget
-  to ask who is reading. The server takes the teams from who signed in, never from the request alone.
+- **One way to read.** Every read names the teams it is for. Notes come from `feed(teams)` and work lists from
+  `work_feed(teams)`, so a query cannot forget to ask who is reading. The list of names reads `membership` for the same
+  teams. The server takes the teams from who signed in, never from the request alone.
   A request is allowed or refused when it starts.
 - **The client.** claude-mem names a team when it shows a board or changes what is shared, and none when an agent
   searches or a session starts. Without a name the answer covers all the teams of whoever asks. A name of a team they
   are not in is answered as if it did not exist. A member of multiple teams must name one when changing sharing,
   backfilling or leaving.
 - **Who is in the answer.** Names, the list of projects, the count of seats and "no close match" cover the same teams as
-  the notes. A person who shares nothing with the reader's teams is not mentioned.
+  the notes. A person of the team who shares nothing is not listed as silent, but a question that names them
+  finds nothing instead of what others wrote. A first name names everyone who has it.
 - **Search.** Each person's nearest 1,000 notes are picked among those the reader may see. So the table of vectors holds
   the project and the time of each note queued for a vector or with one. Notes of the three private types stay out.
 - **Commands.** `mindmaze add <team> <user-id>...` puts people in a team and makes it when it is new.
@@ -157,7 +161,8 @@ share       team, member, project, since           what a member shows a team, a
 2. Done: vectors, and the search that merges words and meaning.
 3. Done: filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
 4. Done: teams inside a company.
-5. A plain HTTP and MCP adapter for other memory engines.
+5. Done: reading over MCP.
+6. Open: sending notes from another engine.
 
 ## Rules
 
