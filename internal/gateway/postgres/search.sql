@@ -1,10 +1,11 @@
 -- $1 the question, $2 the engineers to search (empty for all), $3 how many notes to return, $4 the question's vector
--- (null to search by words only), $5 $6 $7 the filters since, types and files (null for all notes).
+-- (null to search by words only), $5 $6 $7 the filters since, types and files
+-- (null for all notes), $8 the teams of the reader.
 -- By words: the question's rarest words pick the notes, then all its words score them with BM25 (k1 1.2, b 0.75).
 -- By meaning: the notes whose vectors point the same way as the question's. The places in both lists are added up.
 WITH kept AS MATERIALIZED (
   -- What the filters leave. Without one this is not read, as all notes would take long.
-  SELECT id FROM filtered($5, $6, $7)
+  SELECT id FROM feed($8, $5, $6, $7)
   WHERE num_nonnulls($5::timestamptz, $6::text[], $7::text[]) > 0 AND (cardinality($2::text[]) = 0 OR user_id = ANY ($2))
 ), total AS MATERIALIZED (
   SELECT every, CASE WHEN num_nonnulls($5, $6, $7) > 0 THEN (SELECT greatest(count(*), 1) FROM kept)
@@ -26,7 +27,7 @@ WITH kept AS MATERIALIZED (
     WHEN num_nonnulls($5, $6, $7) > 0 AND t.asked < coalesce(c.share, 0.005) * t.every THEN EXISTS (
       SELECT FROM kept WHERE (SELECT search @@ quote_literal(w.lexeme)::tsquery FROM observation o WHERE o.id = kept.id))
     ELSE EXISTS (
-      SELECT FROM filtered($5, $6, $7) f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
+      SELECT FROM feed($8, $5, $6, $7) f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
         AND (cardinality($2) = 0 OR f.user_id = ANY ($2))) END
 ), rare AS MATERIALIZED (
   -- As many words as together hold about 100,000 notes, to read about as much however large the table gets.
@@ -37,7 +38,7 @@ WITH kept AS MATERIALIZED (
   WHERE nth = 1 OR w.total * t.every <= 100000
 ), matched AS MATERIALIZED (
   SELECT f.id, f.user_id, r.lexeme
-  FROM rare r JOIN filtered($5, $6, $7) f ON f.search @@ quote_literal(r.lexeme)::tsquery
+  FROM rare r JOIN feed($8, $5, $6, $7) f ON f.search @@ quote_literal(r.lexeme)::tsquery
   WHERE cardinality($2) = 0 OR f.user_id = ANY ($2)
 ), weight AS MATERIALIZED (
   SELECT w.lexeme, ln(1 + t.asked / coalesce(m.notes, w.share * t.asked)) AS weight
@@ -51,7 +52,7 @@ WITH kept AS MATERIALIZED (
   WHERE nth <= 1000
 ), scored AS (
   SELECT f.id, f.user_id, s.score
-  FROM candidate JOIN feed f USING (id)
+  FROM candidate JOIN feed($8) f USING (id)
   CROSS JOIN LATERAL (SELECT tsvector_to_array(to_tsvector('english', f.title)) AS words OFFSET 0) title
   CROSS JOIN LATERAL (
     -- A note holds 90 different words on average. A word in the title counts as two more uses.
@@ -62,20 +63,34 @@ WITH kept AS MATERIALIZED (
 ), by_words AS (
   SELECT id, user_id, row_number() OVER (ORDER BY score DESC, id DESC) AS place, score >= max(score) OVER () / 2 AS good
   FROM scored
+), shared AS MATERIALIZED (
+  SELECT user_id, project_key, min(since) AS since FROM share
+  WHERE $4::real[] IS NOT NULL AND team_id = ANY ($8)
+    AND (cardinality($2) = 0 OR user_id = ANY ($2))
+  GROUP BY user_id, project_key
 ), nearest AS MATERIALIZED (
   -- One bit a number is enough to pick each engineer's nearest 1,000 and quick to compare. The whole vectors then put
-  -- them in order.
-  SELECT note_id
-  FROM member m CROSS JOIN LATERAL (
-    SELECT note_id FROM embedding WHERE user_id = m.user_id AND vector IS NOT NULL
-      AND (num_nonnulls($5, $6, $7) = 0 OR note_id IN (SELECT id FROM kept))
-    ORDER BY bits <~> binary_quantize($4::real[]::halfvec(384))::bit(384), note_id DESC LIMIT 1000) n
-  WHERE $4::real[] IS NOT NULL AND (cardinality($2) = 0 OR user_id = ANY ($2))
+  -- them in order. A person can share all projects from one day and some of them from an earlier one: those notes come
+  -- second.
+  SELECT n.note_id
+  FROM (SELECT user_id, min(since) FILTER (WHERE project_key = '*') AS all_since FROM shared GROUP BY user_id) m
+  CROSS JOIN LATERAL (
+    SELECT note_id FROM (
+      SELECT note_id, bits FROM embedding
+      WHERE user_id = m.user_id AND vector IS NOT NULL AND created_at >= m.all_since
+      UNION ALL
+      SELECT e.note_id, e.bits FROM shared s JOIN embedding e USING (user_id, project_key)
+      WHERE s.user_id = m.user_id AND s.project_key <> '*' AND e.vector IS NOT NULL
+        AND e.created_at >= s.since AND (m.all_since IS NULL OR e.created_at < m.all_since)
+    ) visible
+    WHERE num_nonnulls($5, $6, $7) = 0 OR note_id IN (SELECT id FROM kept)
+    ORDER BY bits <~> binary_quantize($4::real[]::halfvec(384))::bit(384), note_id DESC LIMIT 1000
+  ) n
 ), by_meaning AS (
   SELECT id, user_id, row_number() OVER (ORDER BY nearness DESC, id DESC) AS place
   FROM (
     SELECT note_id AS id, user_id, -(vector <#> $4::real[]::halfvec(384)) AS nearness
-    FROM nearest JOIN embedding USING (note_id)) n
+    FROM nearest CROSS JOIN LATERAL (SELECT user_id, vector FROM embedding WHERE note_id = nearest.note_id OFFSET 0) e) n
   -- The nearest note to a question nobody wrote about reaches 0.68.
   WHERE nearness > 0.68
 ), merged AS (
@@ -89,5 +104,5 @@ WITH kept AS MATERIALIZED (
   ORDER BY place LIMIT $3
 )
 SELECT f.id::text, user_id, display_name, project, type, title, narrative, created_at
-FROM picked JOIN feed f USING (id)
+FROM picked JOIN feed($8) f USING (id)
 ORDER BY place

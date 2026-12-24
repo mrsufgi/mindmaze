@@ -2,8 +2,10 @@
 //
 //	mindmaze serve
 //	mindmaze invite <user-id> <display name> [owner]
-//	mindmaze open <user-id>
+//	mindmaze open <user-id> [team]
 //	mindmaze revoke <user-id>
+//	mindmaze add <team> <user-id>...
+//	mindmaze remove <team> <user-id>
 package main
 
 import (
@@ -26,7 +28,8 @@ import (
 	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
 )
 
-var errUsage = errors.New("usage: mindmaze serve | invite <user-id> <display name> [owner] | open <user-id> | revoke <user-id>")
+var errUsage = errors.New("usage: mindmaze serve | invite <user-id> <display name> [owner] | open <user-id> [team] | revoke <user-id>" +
+	" | add <team> <user-id>... | remove <team> <user-id>")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -62,21 +65,33 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 
-	switch command := args[0]; {
-	case command == "serve" && len(args) == 1:
+	return command(ctx, cfg, store, team, args)
+}
+
+func command(ctx context.Context, cfg *config.Config, store *postgres.Store, team memory.Team, args []string) error {
+	switch name := args[0]; {
+	case name == "serve" && len(args) == 1:
 		return serve(ctx, cfg, store, team)
-	case command == "invite" && (len(args) == 3 || len(args) == 4):
+	case name == "invite" && (len(args) == 3 || len(args) == 4):
 		return invite(ctx, cfg, store, args[1:])
-	case command == "open" && len(args) == 2:
-		return openOlder(ctx, store, args[1])
-	case command == "revoke" && len(args) == 2:
+	case name == "open" && (len(args) == 2 || len(args) == 3):
+		teamName := ""
+		if len(args) == 3 {
+			teamName = args[2]
+		}
+		return openOlder(ctx, store, args[1], teamName)
+	case name == "add" && len(args) >= 3:
+		return store.Add(ctx, args[1], args[2:])
+	case name == "remove" && len(args) == 3:
+		return store.Remove(ctx, args[1], args[2])
+	case name == "revoke" && len(args) == 2:
 		return store.Revoke(ctx, args[1])
 	}
 	return errUsage
 }
 
-func openOlder(ctx context.Context, store *postgres.Store, memberID string) error {
-	notes, entries, err := store.OpenOlder(ctx, memberID)
+func openOlder(ctx context.Context, store *postgres.Store, memberID, teamName string) error {
+	notes, entries, err := store.OpenOlder(ctx, memberID, teamName)
 	if err != nil {
 		return err
 	}

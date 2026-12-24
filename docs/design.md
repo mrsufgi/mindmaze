@@ -19,7 +19,7 @@ Not planned: a separate vector store, a search index of our own, a hosted servic
 ## Layout
 
 ```
-cmd/mindmaze/                 serve, invite, open, revoke
+cmd/mindmaze/                 serve, invite, open, revoke, add, remove
 internal/config/              settings and the logger
 internal/domain/memory/       notes, people, sharing, how an answer reads. No database, no HTTP
 internal/gateway/postgres/    pgx, schema.sql, search.sql
@@ -34,9 +34,9 @@ package under `delivery/`.
 ## A note
 
 A note has an author, a project, a type, a title, a text, a time, and the session it was written in. It is private
-until its author shares the project. Every read goes through the view `feed`, which holds shared notes of active
-members only, so a query cannot forget the rule. The same view leaves out the types `frustration`, `emotional_signal`
-and `sensitive`, which claude-mem gives to notes about how a person felt or with something sensitive in them. Those stay
+until its author shares the project. Every read goes through the function `feed(teams)`, which holds notes shared with those teams since the share
+began. The function leaves out the types `frustration`, `emotional_signal` and `sensitive`, which claude-mem gives to
+notes about how a person felt or with something sensitive in them. Those stay
 with their author, also in a shared project and when the model that wrote the type put more around its name.
 
 A subtitle, the facts and the files a note read or changed are kept beside it in the table `detail`: a search reads
@@ -46,28 +46,28 @@ client uploads them again.
 
 ## Vectors
 
-- Each note teammates can read has one vector, made from the first 900 characters of its title and text by
+- Each note except those of the three private types gets a vector, made from the first 900 characters of its title and text by
   `bge-small-en-v1.5` (384 numbers, 8-bit model).
 - Saving a note never waits for the model. A trigger puts the note in the table `embedding` without a vector, and the
   server fills in what is missing, the latest notes first. New notes, edited notes and the first fill of an old
   database are the same work. An edit waits while the vector of the same note is being made.
-- The same trigger takes a note out of `embedding` when it is hidden or moved to a private project. A search looks at
-  each person's nearest 1,000 only, so hidden notes must not be among them.
-- A note without a vector is still found by its words. Without `MODEL_DIR` the whole search is by words.
+- The same trigger keeps the project and time of a note in `embedding` and takes it out when its type becomes private.
+  A search checks sharing before picking each person's nearest 1,000 notes.
+- A note the model cannot read loses its embedding row. A note without a vector is still found
+  by its words. Without `MODEL_DIR` the whole search is by words.
 - The model runs inside the server. ONNX Runtime reports how it is used to Microsoft unless it is told not to. The
   server tells it, and the contract test fails when a report leaves.
 - Vectors of two models cannot be compared. After a change of model, run `UPDATE embedding SET vector = NULL` once.
 
 ## Search
 
-1. By words: the question's rarest words pick the notes, BM25 scores them.
-2. By meaning: one bit per number picks each person's 1,000 notes nearest to the question, the whole vectors put them
-   in order. A note below a fixed nearness is left out, so a question nobody wrote about finds nothing.
+1. By words: the question's rarest words pick the notes, BM25 scores them. How rare a word is, is estimated from all notes.
+2. By meaning: one bit per number picks each person's 1,000 visible notes nearest to the question, the whole vectors
+   put them in order. A note below a fixed nearness is left out, so a question nobody wrote about finds nothing.
 3. The places in the two lists are added up, so their scores need not be comparable.
 4. The answer is grouped by person. Everyone with a good note is in it, and it names who has none.
 
-A question can hold filters: `file:`, `since:` and `type:`. The function `filtered` in `schema.sql` is the view `feed`
-with the filters applied, so the search and the list of the latest notes cannot disagree about them. They apply before
+A question can hold filters: `file:`, `since:` and `type:`. The function `feed` in `schema.sql` takes these filters, so the search and the list of the latest notes cannot disagree about them. They apply before
 each person's 1,000 notes are picked, or a rare note would never be among them. `file:` matches the end of a path at a
 slash, because two people keep one project in different places. The index holds the last part of each path, and only a
 question that names a folder compares whole paths. The answer says how the filters were read, so that an agent sees when
@@ -138,13 +138,15 @@ share       team, member, project, since           what a member shows a team, a
 - **Moving a note.** A note is read by whoever reads the project it is in now. Moving it to a private project hides it.
 - **One way to read.** Every read names the teams it is for: `feed(teams)` replaces the view, so a query cannot forget
   to ask who is reading. The server takes the teams from who signed in, never from the request alone.
+  A request is allowed or refused when it starts.
 - **The client.** claude-mem names a team when it shows a board or changes what is shared, and none when an agent
   searches or a session starts. Without a name the answer covers all the teams of whoever asks. A name of a team they
-  are not in is answered as if it did not exist.
+  are not in is answered as if it did not exist. A member of multiple teams must name one when changing sharing,
+  backfilling or leaving.
 - **Who is in the answer.** Names, the list of projects, the count of seats and "no close match" cover the same teams as
   the notes. A person who shares nothing with the reader's teams is not mentioned.
 - **Search.** Each person's nearest 1,000 notes are picked among those the reader may see. So the table of vectors holds
-  the project and the time of every note, and a vector for each note except those of the three private types.
+  the project and the time of each note queued for a vector or with one. Notes of the three private types stay out.
 - **Commands.** `mindmaze add <team> <user-id>...` puts people in a team and makes it when it is new.
   `mindmaze remove <team> <user-id>` takes one out. A new team sees nothing until its members choose what to share with
   it, in claude-mem with `teambrain share --team <id>`.
@@ -154,7 +156,7 @@ share       team, member, project, since           what a member shows a team, a
 1. Done: the Go server with everything the claude-mem client needs, and word search.
 2. Done: vectors, and the search that merges words and meaning.
 3. Done: filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
-4. Teams inside a company.
+4. Done: teams inside a company.
 5. A plain HTTP and MCP adapter for other memory engines.
 
 ## Rules

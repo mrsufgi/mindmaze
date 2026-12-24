@@ -44,33 +44,28 @@ func (s *Server) status(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !member.Active {
-		return teamList{}, nil
-	}
-	keys, err := s.store.Shares(r.Context(), member.ID)
+	status, err := s.store.Status(r.Context(), member.ID)
 	if err != nil {
 		return nil, err
 	}
-	seats, err := s.store.Seats(r.Context())
-	if err != nil {
-		return nil, err
+	answer := teamList{}
+	for _, row := range status {
+		team := teamStatus{Team: row.Team, Broadcasting: len(row.Projects) > 0, Projects: &row.Projects, Role: member.Role, SeatLimit: seatLimit, SeatsUsed: row.Seats}
+		if slices.Contains(row.Projects, memory.AllProjects) {
+			team.Projects = nil
+		}
+		answer.Teams = append(answer.Teams, team)
 	}
-	team := teamStatus{
-		Team: s.team, Broadcasting: len(keys) > 0, Projects: &keys, Role: member.Role, SeatLimit: seatLimit, SeatsUsed: seats,
-	}
-	if slices.Contains(keys, memory.AllProjects) {
-		team.Projects = nil
-	}
-	return teamList{Teams: []teamStatus{team}}, nil
+	return answer, nil
 }
 
 func (s *Server) brief(ctx context.Context, in input) (any, error) {
 	key := memory.ProjectKey(in.params.Get("project"))
-	notes, err := s.store.Recent(ctx, in.member.ID, key)
+	notes, err := s.store.Recent(ctx, in.teams, in.member.ID, key)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"projectKey": key, "team": s.team, "text": memory.Brief(notes, briefUnits)}, nil
+	return map[string]any{"projectKey": key, "team": in.team, "text": memory.Brief(notes, briefUnits)}, nil
 }
 
 type searchResult struct {
@@ -94,7 +89,7 @@ func (s *Server) search(ctx context.Context, in input) (any, error) {
 		return nil, refuse(http.StatusBadRequest, "query_required")
 	}
 	limit := int(min(max(cmp.Or(asked.Limit, 10), 1), 50))
-	answer, err := s.store.Ask(ctx, asked.Query, limit)
+	answer, err := s.store.Ask(ctx, in.teams, asked.Query, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -142,20 +137,20 @@ func (s *Server) memories(ctx context.Context, in input) (any, error) {
 		if !ok {
 			return nil, memory.ErrNotFound
 		}
-		note, err := s.store.Note(ctx, id)
+		note, err := s.store.Note(ctx, in.teams, id)
 		if err != nil {
 			return nil, err
 		}
 		return toSharedNote(&note), nil
 	}
 	before, _ := noteID(in.params, "before")
-	notes, err := s.store.Notes(ctx, postgres.Filter{
+	notes, err := s.store.Notes(ctx, in.teams, postgres.Filter{
 		AuthorID: in.params.Get("author"), Project: in.params.Get("project"), Words: in.params.Get("query"), Before: before,
 	}, notesPerPage+1)
 	if err != nil {
 		return nil, err
 	}
-	projects, err := s.store.Scopes(ctx)
+	projects, err := s.store.Scopes(ctx, in.teams)
 	if err != nil {
 		return nil, err
 	}
@@ -204,8 +199,8 @@ type boardList struct {
 	UserID          string      `json:"user_id"`
 }
 
-func (s *Server) board(ctx context.Context, _ input) (any, error) {
-	lists, err := s.store.Board(ctx)
+func (s *Server) board(ctx context.Context, in input) (any, error) {
+	lists, err := s.store.Board(ctx, in.teams)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +264,7 @@ func (s *Server) membership(ctx context.Context, in input) (any, error) {
 	if !*asked.Broadcasting {
 		keys = []string{}
 	}
-	return done, s.store.SetShares(ctx, in.member.ID, keys)
+	return done, s.store.SetShares(ctx, in.member.ID, in.team.ID, keys)
 }
 
 // projectKeys reads which projects to share. Only null means all of them: a list that was left out, or the name "*",
@@ -306,16 +301,16 @@ func (s *Server) backfill(ctx context.Context, in input) (any, error) {
 	if asked.Days < 1 || asked.Days > 90 {
 		return nil, refuse(http.StatusBadRequest, "bad_days")
 	}
-	run, err := s.store.ShareOlder(ctx, in.member.ID, asked.Days)
+	run, err := s.store.ShareOlder(ctx, in.member.ID, in.team.ID, asked.Days)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"copied": run.Copied, "ok": true, "run_id": run.RunID, "since": timestamp(run.Since),
-		"truncated": run.Truncated, "until": timestamp(run.Until),
+		"truncated": false, "until": timestamp(run.Until),
 	}, nil
 }
 
 func (s *Server) leave(ctx context.Context, in input) (any, error) {
-	return done, s.store.Leave(ctx, in.member.ID)
+	return done, s.store.Leave(ctx, in.member.ID, in.team.ID)
 }

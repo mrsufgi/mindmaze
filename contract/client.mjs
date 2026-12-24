@@ -205,11 +205,11 @@ check((await joinTeam(earlierLink)) === null, 'a new invite replaces the unused 
 const ada = openDevice('ada', adaReady),
 	grace = openDevice('grace', graceReady);
 const { teamId } = ada.connection;
-const visible = async (who) => {
+const visible = async (who, selectedTeam = teamId) => {
 	const page = must(
 		await tb.fetchTeamBrainMemories(
 			who.connection,
-			new URLSearchParams({ team_id: teamId }),
+			new URLSearchParams({ team_id: selectedTeam }),
 			T,
 			true,
 		),
@@ -460,7 +460,6 @@ for (const [projects, title] of [
 ada.note('old-repo', 'Older than sharing', 'opened by an owner');
 await ada.push();
 await teamDb("UPDATE share SET since = now() WHERE user_id = 'ada'");
-await teamDb("UPDATE observation SET shared_at = NULL WHERE project = 'old-repo'");
 const closed = !(await visible(grace)).some((m) => m.title === 'Older than sharing');
 await run('open', 'ada');
 check(
@@ -516,6 +515,7 @@ grace.note('webapp', 'Loading states', 'Wrap the chart in Suspense.');
 await ada.push();
 await grace.push();
 await teamDb("INSERT INTO member (user_id, display_name) VALUES ('quiet', 'Quiet')");
+await teamDb(`INSERT INTO membership (team_id, user_id) VALUES ('${teamId}', 'quiet')`);
 await teamDb('ANALYZE observation');
 const top = async (query, limit) =>
 	must(await tb.searchTeamBrain(grace.connection, query, limit, T)).text;
@@ -597,7 +597,7 @@ check(
 	'a long answer shortens its notes instead of dropping some',
 	many.length,
 );
-await teamDb("DELETE FROM member WHERE user_id = 'quiet'");
+await teamDb("DELETE FROM membership WHERE user_id = 'quiet'; DELETE FROM member WHERE user_id = 'quiet'");
 
 const shelf = ada.note('webapp', 'Shelves are oak', 'Pine bent.\nOak did not.', {
 	facts: ['Oak holds forty bowls'],
@@ -612,7 +612,8 @@ const shelfSession = ada.store.db
 ada.observe(shelfSession, 'webapp', 'Oak smells of rain', '<li>'.repeat(3000));
 await ada.push();
 await teamDb(
-	"UPDATE observation SET created_at = now() - interval '3 days' WHERE title = 'Kiln minimums'",
+	`WITH aged AS (UPDATE observation SET created_at = now() - interval '3 days' WHERE title = 'Kiln minimums' RETURNING id, created_at)
+	 UPDATE embedding e SET created_at = aged.created_at FROM aged WHERE e.note_id = aged.id`,
 );
 const titlesIn = (text) =>
 	[...text.matchAll(/^\\?#\d+ \S+ \[\w+\] (.*) · /gm)].map((m) => m[1]);
@@ -721,6 +722,58 @@ check(
 );
 check((await joinTeam(unusedLink)) === null, 'an invite from before the restore is refused');
 
+await run('add', 'Pottery', 'ada', 'grace');
+const potteryId = await teamDb("SELECT id FROM team WHERE name = 'Pottery'");
+const twoTeams = must(await tb.fetchTeamBrainStatus(ada.connection, T, true));
+check(
+	twoTeams.length === 2 && JSON.stringify(twoTeams).includes(teamId) && JSON.stringify(twoTeams).includes(potteryId),
+	'status lists both teams',
+	twoTeams,
+);
+must(await share(['webapp', 'brand-new-repo']));
+must(await tb.updateTeamBrainMembership(
+	ada.connection,
+	{ broadcasting: true, projects: ['pottery'], teamId: potteryId },
+	T,
+));
+await Bun.sleep(20);
+ada.note('webapp', 'Porcelain plates', 'A new plate');
+ada.note('pottery', 'Porcelain vases', 'A new vase');
+ada.store.appendWorkStateEntry({
+	fields: { status: 'todo', task: 'Shape a vase' },
+	listName: 'vases',
+	project: 'pottery',
+});
+await ada.push();
+const companyNotes = await visible(grace);
+const potteryNotes = await visible(grace, potteryId);
+check(
+	companyNotes.some((m) => m.title === 'Porcelain plates') &&
+		!companyNotes.some((m) => m.title === 'Porcelain vases') &&
+		potteryNotes.some((m) => m.title === 'Porcelain vases') &&
+		!potteryNotes.some((m) => m.title === 'Porcelain plates'),
+	'memories show the selected team',
+);
+const companyBoard = must(await tb.fetchTeamBrainBoard(grace.connection, teamId, T, true));
+const potteryBoard = must(await tb.fetchTeamBrainBoard(grace.connection, potteryId, T, true));
+check(
+	!companyBoard.lists.some((l) => l.name === 'vases') &&
+		potteryBoard.lists.some((l) => l.name === 'vases'),
+	'boards show the selected team',
+);
+const porcelain = await searchText('porcelain');
+check(
+	porcelain.includes('Porcelain plates') && porcelain.includes('Porcelain vases'),
+	'a search covers both teams',
+	porcelain,
+);
+must(await tb.leaveTeamBrainTeam(ada.connection, potteryId, T));
+check(
+	must(await tb.fetchTeamBrainStatus(ada.connection, T, true)).length === 1 &&
+		(await visible(grace)).some((m) => m.title === 'Porcelain plates') &&
+		(await visible(grace, potteryId)).length === 0,
+	'leaving one team keeps the other',
+);
 must(await tb.leaveTeamBrainTeam(ada.connection, teamId, T));
 const left = await teamDb(
 	"SELECT (SELECT count(*) FROM observation WHERE user_id = 'ada') + (SELECT count(*) FROM work_entry WHERE user_id = 'ada')",

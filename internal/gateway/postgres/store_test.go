@@ -26,7 +26,7 @@ func TestAnUnreachableDatabaseHasAName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.Seats(t.Context())
+	_, err = store.Status(t.Context(), "dana")
 	if code := postgres.ErrorCode(err); code != "cannot_connect" {
 		t.Errorf("code = %q for %v", code, errors.Unwrap(err))
 	}

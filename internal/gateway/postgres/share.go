@@ -2,8 +2,8 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,31 +11,8 @@ import (
 	"github.com/mrsufgi/mindmaze/internal/domain/memory"
 )
 
-const (
-	// projectShared holds when the author of row n shares its project.
-	projectShared = `EXISTS (SELECT FROM share s WHERE s.user_id = n.user_id AND s.project_key IN (n.project_key, '*'))`
-	// hideUnshared takes back what is no longer shared, so that sharing the project again later does not show it.
-	hideUnshared   = ` n SET shared_at = NULL WHERE n.user_id = $1 AND n.shared_at IS NOT NULL AND NOT ` + projectShared
-	hideNotes      = `UPDATE observation` + hideUnshared
-	hideEntries    = `UPDATE work_entry` + hideUnshared
-	openUnshared   = ` n SET shared_at = now() WHERE n.user_id = $1 AND n.shared_at IS NULL AND ` + projectShared
-	openNotes      = `UPDATE observation` + openUnshared
-	openEntries    = `UPDATE work_entry` + openUnshared
-	backfillAtMost = 5000
-)
-
-// Shares lists the project keys a member shares.
-func (s *Store) Shares(ctx context.Context, memberID string) ([]string, error) {
-	rows, _ := s.pool.Query(ctx, `SELECT project_key FROM share WHERE user_id = $1 ORDER BY 1`, memberID)
-	keys, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("reading the shares: %w", err)
-	}
-	return keys, nil
-}
-
-// SetShares makes keys the only projects a member shares.
-func (s *Store) SetShares(ctx context.Context, memberID string, keys []string) error {
+// SetShares makes keys the only projects a member shares with a team.
+func (s *Store) SetShares(ctx context.Context, memberID, teamID string, keys []string) error {
 	ctx, cancel := outlasting(ctx)
 	defer cancel()
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -43,14 +20,25 @@ func (s *Store) SetShares(ctx context.Context, memberID string, keys []string) e
 			return err
 		}
 		// The member's access can end while this waits.
-		var active bool
-		if err := tx.QueryRow(ctx, `SELECT active FROM member WHERE user_id = $1`, memberID).Scan(&active); err != nil {
+		var belongs bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM membership WHERE user_id = $1 AND team_id = $2)`, memberID, teamID).Scan(&belongs); err != nil {
 			return err
 		}
-		if !active {
-			return memory.ErrNotFound
+		if !belongs {
+			return memory.ErrNotMember
 		}
-		return setShares(ctx, tx, memberID, keys)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO share (team_id, user_id, project_key, since)
+			SELECT $2, $1, key, coalesce(
+				(SELECT min(since) FROM share WHERE user_id = $1 AND team_id = $2 AND project_key IN (key, '*')),
+				statement_timestamp())
+			FROM (SELECT DISTINCT unnest($3::text[]) AS key) keys
+			ON CONFLICT (team_id, user_id, project_key) DO UPDATE SET since = least(share.since, EXCLUDED.since)`, memberID, teamID, keys); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM share WHERE user_id = $1 AND team_id = $2
+			AND NOT ('*' = ANY (coalesce($3::text[], '{}'))) AND project_key <> ALL (coalesce($3::text[], '{}'))`, memberID, teamID, keys)
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("sharing: %w", err)
@@ -58,69 +46,39 @@ func (s *Store) SetShares(ctx context.Context, memberID string, keys []string) e
 	return nil
 }
 
-// setShares hides notes outside the new scope at once. Notes written before their project was first shared stay
-// private, so a project keeps its `since` when the scope changes around it. The caller holds the member's lock.
-func setShares(ctx context.Context, tx pgx.Tx, memberID string, keys []string) error {
-	hide := func() error {
-		if _, err := tx.Exec(ctx, hideNotes, memberID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, hideEntries, memberID)
-		return err
-	}
-	if err := hide(); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO share (user_id, project_key, since)
-		SELECT $1, key, COALESCE((SELECT min(since) FROM share WHERE user_id = $1 AND project_key IN (key, '*')), now())
-		FROM unnest($2::text[]) key
-		ON CONFLICT DO NOTHING`, memberID, keys); err != nil {
-		return err
-	}
-	if !slices.Contains(keys, memory.AllProjects) {
-		// A nil list arrives as NULL, which would delete nothing.
-		if _, err := tx.Exec(ctx, `DELETE FROM share WHERE user_id = $1 AND project_key <> ALL (COALESCE($2::text[], '{}'))`,
-			memberID, keys); err != nil {
-			return err
-		}
-	}
-	return hide()
-}
-
 // Backfill is what sharing older notes did.
 type Backfill struct {
-	RunID     int64
-	Copied    int64
-	Truncated bool
-	Since     time.Time
-	Until     time.Time
+	RunID  int64
+	Copied int64
+	Since  time.Time
+	Until  time.Time
 }
 
-// ShareOlder shares a member's notes of the last days that are in shared projects, newest first.
-func (s *Store) ShareOlder(ctx context.Context, memberID string, days int) (Backfill, error) {
+// ShareOlder shares older notes of the projects shared with this team.
+func (s *Store) ShareOlder(ctx context.Context, memberID, teamID string, days int) (Backfill, error) {
 	run := Backfill{Until: time.Now()}
 	run.Since = run.Until.Add(-time.Duration(days) * 24 * time.Hour)
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockMember(ctx, tx, memberID); err != nil {
 			return err
 		}
-		var sharing bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM share WHERE user_id = $1), nextval('backfill_run_id')`, memberID).
-			Scan(&sharing, &run.RunID); err != nil {
+		var before, after int64
+		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM feed(ARRAY[$2::uuid]) WHERE user_id = $1),
+			nextval('backfill_run_id')`, memberID, teamID).Scan(&before, &run.RunID); err != nil {
 			return err
 		}
-		if !sharing {
+		tag, err := tx.Exec(ctx, `UPDATE share SET since = least(since, $3) WHERE user_id = $1 AND team_id = $2`, memberID, teamID, run.Since)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
 			return memory.ErrNotSharing
 		}
-		tag, err := tx.Exec(ctx, `
-			UPDATE observation SET shared_at = now() WHERE id IN (
-				SELECT n.id FROM observation n
-				WHERE n.user_id = $1 AND n.shared_at IS NULL AND n.created_at BETWEEN $2 AND $3 AND `+projectShared+`
-				ORDER BY n.created_at DESC LIMIT $4)`, memberID, run.Since, run.Until, backfillAtMost)
-		run.Copied = tag.RowsAffected()
-		run.Truncated = run.Copied == backfillAtMost
-		return err
+		if countErr := tx.QueryRow(ctx, `SELECT count(*) FROM feed(ARRAY[$2::uuid]) WHERE user_id = $1`, memberID, teamID).Scan(&after); countErr != nil {
+			return countErr
+		}
+		run.Copied = after - before
+		return nil
 	})
 	if err != nil {
 		return Backfill{}, fmt.Errorf("sharing older notes: %w", err)
@@ -128,33 +86,36 @@ func (s *Store) ShareOlder(ctx context.Context, memberID string, days int) (Back
 	return run, nil
 }
 
-// OpenOlder shares every older note of the projects a member shares. Notes still uploading follow by themselves.
-func (s *Store) OpenOlder(ctx context.Context, memberID string) (notes, entries int64, _ error) {
+// OpenOlder shares every older note of the projects a member shares.
+func (s *Store) OpenOlder(ctx context.Context, memberID, teamName string) (notes, entries int64, _ error) {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if err := lockMember(ctx, tx, memberID); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE share SET since = '-infinity' WHERE user_id = $1`, memberID)
+		var teamID string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM team WHERE $1 = '' OR name = $1 ORDER BY created_at, id LIMIT 1`, teamName).Scan(&teamID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("team %s: %w", teamName, memory.ErrNotFound)
+			}
+			return err
+		}
+		var oldNotes, oldEntries int64
+		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM feed(ARRAY[$2::uuid]) WHERE user_id = $1),
+			(SELECT count(*) FROM work_feed(ARRAY[$2::uuid]) WHERE user_id = $1)`, memberID, teamID).Scan(&oldNotes, &oldEntries); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE share SET since = '-infinity' WHERE user_id = $1 AND team_id = $2`, memberID, teamID)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
 			return memory.ErrNotSharing
 		}
-		if tag, err = tx.Exec(ctx, openNotes, memberID); err != nil {
-			return err
-		}
-		notes = tag.RowsAffected()
-		tag, err = tx.Exec(ctx, openEntries, memberID)
-		entries = tag.RowsAffected()
-		return err
+		return tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM feed(ARRAY[$2::uuid]) WHERE user_id = $1) - $3,
+			(SELECT count(*) FROM work_feed(ARRAY[$2::uuid]) WHERE user_id = $1) - $4`, memberID, teamID, oldNotes, oldEntries).Scan(&notes, &entries)
 	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("opening %s: %w", memberID, err)
-	}
-	// Search takes half a minute on the old statistics after a large change.
-	if _, err = s.pool.Exec(ctx, `VACUUM ANALYZE observation, work_entry`); err != nil {
-		return 0, 0, fmt.Errorf("updating the statistics: %w", err)
 	}
 	return notes, entries, nil
 }

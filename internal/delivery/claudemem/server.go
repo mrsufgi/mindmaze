@@ -3,6 +3,7 @@
 package claudemem
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -55,9 +57,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/teambrain/brief", s.teamCall(s.brief))
 	mux.Handle("GET /api/teambrain/cli/board", s.teamCall(s.board))
 	mux.Handle("GET /api/teambrain/cli/memories", s.teamCall(s.memories))
-	mux.Handle("POST /api/teambrain/cli/backfill", s.teamCall(s.backfill))
-	mux.Handle("POST /api/teambrain/cli/leave", s.teamCall(s.leave))
-	mux.Handle("POST /api/teambrain/cli/membership", s.teamCall(s.membership))
+	mux.Handle("POST /api/teambrain/cli/backfill", s.teamCall(oneTeam(s.backfill)))
+	mux.Handle("POST /api/teambrain/cli/leave", s.teamCall(oneTeam(s.leave)))
+	mux.Handle("POST /api/teambrain/cli/membership", s.teamCall(oneTeam(s.membership)))
 	mux.Handle("POST /api/teambrain/search", s.teamCall(s.search))
 	return mux
 }
@@ -98,6 +100,8 @@ func (s *Server) toRefusal(r *http.Request, err error) refusalError {
 	switch {
 	case errors.Is(err, memory.ErrUnauthorized):
 		return refuse(http.StatusUnauthorized, "unauthorized")
+	case errors.Is(err, memory.ErrNotMember):
+		return refuse(http.StatusNotFound, "not_a_member")
 	case errors.Is(err, memory.ErrNotFound):
 		return refuse(http.StatusNotFound, "not_found")
 	case errors.Is(err, memory.ErrNotSharing):
@@ -145,7 +149,7 @@ func (s *Server) verify(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !member.Active {
+	if len(member.Teams) == 0 {
 		return nil, memory.ErrUnauthorized
 	}
 	return map[string]string{"userId": member.ID}, nil
@@ -154,37 +158,64 @@ func (s *Server) verify(r *http.Request) (any, error) {
 // input is what a member sends with a call about the team.
 type input struct {
 	member memory.Member
+	team   memory.Team
+	teams  []string
 	params url.Values
 	body   []byte
 }
 
-// teamCall lets an active member of this team through.
+// teamCall checks the requested team and passes the teams the member may read.
 func (s *Server) teamCall(call func(context.Context, input) (any, error)) http.Handler {
-	return withHeader("X-CMEM-Team-Id", s.team.ID, s.reply(func(r *http.Request) (any, error) {
-		member, err := s.authenticate(r)
-		if err != nil {
-			return nil, err
-		}
-		in := input{member: member, params: r.URL.Query(), body: []byte("{}")}
-		if r.Method == http.MethodPost {
-			if in.body, err = read(r, maxBodyBytes); err != nil {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.reply(func(r *http.Request) (any, error) {
+			member, err := s.authenticate(r)
+			if err != nil {
 				return nil, err
 			}
+			in := input{member: member, params: r.URL.Query(), body: []byte("{}")}
+			if r.Method == http.MethodPost {
+				if in.body, err = read(r, maxBodyBytes); err != nil {
+					return nil, err
+				}
+			}
+			asked, err := decode[struct {
+				TeamID string `json:"team_id"`
+			}](in.body)
+			if err != nil {
+				return nil, err
+			}
+			named := in.params.Get("team_id")
+			if named != "" && asked.TeamID != "" && named != asked.TeamID {
+				return nil, refuse(http.StatusBadRequest, "team_required")
+			}
+			asked.TeamID = cmp.Or(named, asked.TeamID)
+			selected := slices.DeleteFunc(slices.Clone(member.Teams), func(t memory.Team) bool {
+				return asked.TeamID != "" && t.ID != asked.TeamID
+			})
+			switch len(selected) {
+			case 0:
+				return nil, memory.ErrNotMember
+			case 1:
+				w.Header().Set("X-Cmem-Team-Id", selected[0].ID)
+			}
+			in.team = selected[0]
+			for _, t := range selected {
+				in.teams = append(in.teams, t.ID)
+			}
+			return call(r.Context(), in)
+		}).ServeHTTP(w, r)
+	})
+}
+
+// oneTeam refuses a change that does not say which of the member's teams it is for: a guess could share with the wrong
+// people.
+func oneTeam(call func(context.Context, input) (any, error)) func(context.Context, input) (any, error) {
+	return func(ctx context.Context, in input) (any, error) {
+		if len(in.teams) > 1 {
+			return nil, refuse(http.StatusBadRequest, "team_required")
 		}
-		asked, err := decode[struct {
-			TeamID string `json:"team_id"`
-		}](in.body)
-		if err != nil {
-			return nil, err
-		}
-		if in.params.Has("team_id") {
-			asked.TeamID = in.params.Get("team_id")
-		}
-		if !member.Active || (asked.TeamID != "" && asked.TeamID != s.team.ID) {
-			return nil, refuse(http.StatusNotFound, "not_a_member")
-		}
-		return call(r.Context(), in)
-	}))
+		return call(ctx, in)
+	}
 }
 
 func withHeader(name, value string, next http.Handler) http.Handler {

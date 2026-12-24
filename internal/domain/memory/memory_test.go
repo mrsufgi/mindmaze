@@ -70,9 +70,9 @@ func TestWorktreesOfOneProjectShareAKey(t *testing.T) {
 }
 
 var (
-	dana  = memory.Member{ID: "d", Name: "Dana Levi", Active: true, Shares: true}
-	omar  = memory.Member{ID: "o", Name: "Omar", Active: true, Shares: true}
-	quiet = memory.Member{ID: "q", Name: "Quiet", Active: true}
+	dana  = memory.Member{ID: "d", Name: "Dana Levi", Shares: true}
+	omar  = memory.Member{ID: "o", Name: "Omar", Shares: true}
+	quiet = memory.Member{ID: "q", Name: "Quiet"}
 	team  = []memory.Member{dana, omar, quiet}
 	noon  = time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
 )

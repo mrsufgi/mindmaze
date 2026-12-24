@@ -30,6 +30,7 @@ import (
 
 	"github.com/mrsufgi/mindmaze/internal/delivery/claudemem"
 	"github.com/mrsufgi/mindmaze/internal/domain/memory"
+	"github.com/mrsufgi/mindmaze/internal/gateway/embedding"
 	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
 )
 
@@ -116,6 +117,12 @@ func (h *hub) call(method, path, member string, body any) (status int, answer st
 
 func (h *hub) send(method, path string, header http.Header, body any) (status int, answer string) {
 	h.Helper()
+	status, answer, _ = h.sendWithHeaders(method, path, header, body)
+	return status, answer
+}
+
+func (h *hub) sendWithHeaders(method, path string, header http.Header, body any) (status int, answer string, headers http.Header) {
+	h.Helper()
 	var sent []byte
 	if body != nil {
 		var err error
@@ -137,7 +144,7 @@ func (h *hub) send(method, path string, header http.Header, body any) (status in
 	if err != nil {
 		h.Fatal(err)
 	}
-	return response.StatusCode, string(received)
+	return response.StatusCode, string(received), response.Header
 }
 
 // must is call for a request that has to work.
@@ -164,8 +171,9 @@ type op struct {
 func (h *hub) push(member, epoch string, after int64, bodies ...string) (status int, answer string) {
 	h.Helper()
 	ops := make([]op, 0, len(bodies))
+	written := fmt.Sprintf(`"created_at_epoch":"%d"`, time.Now().UnixMilli()+1)
 	for i, body := range bodies {
-		ops = append(ops, op{Seq: after + int64(i) + 1, Body: body})
+		ops = append(ops, op{Seq: after + int64(i) + 1, Body: strings.Replace(body, now, written, 1)})
 	}
 	return h.send(http.MethodPost, "/internal/project", http.Header{"Authorization": {"Bearer " + secret}}, map[string]any{
 		"user_id": member, "epoch": epoch, "ops": ops,
@@ -173,7 +181,7 @@ func (h *hub) push(member, epoch string, after int64, bodies ...string) (status 
 	})
 }
 
-const now = `"created_at_epoch":"4102444800000"` // In 2100, after every share.
+const now = `"created_at_epoch":"0"` // Replaced with the time of the push.
 
 func note(id, title, more string) string {
 	return fmt.Sprintf(`{"kind":"observation","id":%q,"payload":{%s,"project":"webapp","title":%q%s}}`, id, now, title, more)
@@ -314,6 +322,7 @@ func TestCallersWithoutTheRightTokenAreRefused(t *testing.T) {
 		{http.MethodPost, "/internal/project", http.Header{"Authorization": {"Bearer wrong"}}, http.StatusUnauthorized},
 		{http.MethodPost, "/internal/project", http.Header{}, http.StatusUnauthorized},
 		{http.MethodGet, "/internal/verify", http.Header{"Authorization": {"Bearer token of dana"}, "X-User-Id": {"omar"}}, http.StatusUnauthorized},
+		{http.MethodGet, "/internal/verify", http.Header{"Authorization": {"Bearer token of dana"}}, http.StatusUnauthorized},
 		{http.MethodGet, "/api/teambrain/cli/board", http.Header{}, http.StatusUnauthorized},
 		{http.MethodGet, "/api/teambrain/cli/board", http.Header{"Authorization": {"Bearer x"}, "X-User-Id": {"\xff"}}, http.StatusUnauthorized},
 		{http.MethodGet, "/api/teambrain/cli/board?team_id=other", http.Header{"Authorization": {"Bearer token of dana"}, "X-User-Id": {"dana"}}, http.StatusNotFound},
@@ -347,7 +356,7 @@ func TestNobodySharesEverythingByMistake(t *testing.T) {
 		t.Errorf("backfill without sharing: %d", status)
 	}
 	h.share("dana", []string{"webapp"})
-	if err := h.store.SetShares(t.Context(), "dana", nil); err != nil {
+	if err := h.store.SetShares(t.Context(), "dana", h.teamID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if status := h.must(http.MethodGet, "/api/teambrain/cli/status", "dana", nil); !strings.Contains(status, `"projects":[]`) {
@@ -387,24 +396,28 @@ func TestAMoveTakesTheNotesItNames(t *testing.T) {
 	// A path has no project key, and must not keep the one of the project it left.
 	h.push("dana", "1", 5, `{"kind":"mutation","id":"m4","mutation":{"op":"remap_project","where":{"memory_session_id":"s2"},"fields":{"project":"/private"}}}`)
 	equal(t, "titles after a move to a path", []string{}, h.titles())
+	h.push("dana", "1", 6, `{"kind":"mutation","id":"m5","mutation":{"op":"remap_project","where":{"memory_session_id":"s1"},"fields":{"project":"webapp"}}}`)
+	equal(t, "back in a shared project", []string{"moves"}, h.titles())
 }
 
 // A slow page is sent again and again. If the end of the caller's patience undid it, it would never be saved.
 func TestAChangeIsSavedAfterTheCallerGaveUp(t *testing.T) {
 	for name, change := range map[string]struct {
-		run  func(context.Context, *postgres.Store) error
+		run  func(context.Context, *postgres.Store, string) error
 		want []string
 	}{
-		"a page": {func(ctx context.Context, store *postgres.Store) error {
+		"a page": {func(ctx context.Context, store *postgres.Store, _ string) error {
 			_, err := store.Apply(ctx, memory.Page{MemberID: "dana", Epoch: "1", After: 1, Through: 2, Changes: []memory.Change{{
 				Seq: 2, SaveNote: &memory.Draft{DocID: "b", Project: "webapp", Type: "bugfix", Title: "slow", WrittenAt: time.Now()},
 			}}})
 			return err
 		}, []string{"slow", "early"}},
-		"no more sharing": {func(ctx context.Context, store *postgres.Store) error {
-			return store.SetShares(ctx, "dana", nil)
+		"no more sharing": {func(ctx context.Context, store *postgres.Store, teamID string) error {
+			return store.SetShares(ctx, "dana", teamID, nil)
 		}, []string{}},
-		"leaving": {func(ctx context.Context, store *postgres.Store) error { return store.Leave(ctx, "dana") }, []string{}},
+		"leaving": {func(ctx context.Context, store *postgres.Store, teamID string) error {
+			return store.Leave(ctx, "dana", teamID)
+		}, []string{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, ctx := newHub(t), t.Context()
@@ -420,7 +433,7 @@ func TestAChangeIsSavedAfterTheCallerGaveUp(t *testing.T) {
 			impatient, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 			defer cancel()
 			changed := make(chan error, 1)
-			go func() { changed <- change.run(impatient, h.store) }()
+			go func() { changed <- change.run(impatient, h.store, h.teamID) }()
 			<-impatient.Done()
 			if err = other.Rollback(ctx); err != nil {
 				t.Fatal(err)
@@ -560,29 +573,32 @@ func TestFiltersNarrowEveryKindOfQuestion(t *testing.T) {
 	h := newHubWith(t, pottery)
 	h.share("dana", []string{"webapp"})
 	h.share("omar", nil)
+	if _, err := h.db.Exec(t.Context(), `UPDATE share SET since = '-infinity'`); err != nil {
+		t.Fatal(err)
+	}
 	// As many as an answer has places, and newer than the decision teammates can read.
 	for i := range int64(5) {
 		h.push("dana", "1", i, strings.Replace(
 			note(fmt.Sprint("p", i), "Dana's private kiln", `,"type":"decision","files_read":["src/glaze.go"]`), "webapp", "home", 1))
 	}
 	h.push("dana", "1", 5,
-		strings.Replace(note("a", "Dana's old kiln decision", `,"type":"decision","files_read":["src/glaze.go"]`), now, `"created_at_epoch":"4099766400000"`, 1),
+		strings.Replace(note("a", "Dana's old kiln decision", `,"type":"decision","files_read":["src/glaze.go"]`), now, fmt.Sprintf(`"created_at_epoch":"%d"`, time.Now().Add(-2*time.Hour).UnixMilli()), 1),
 		note("b", "Dana's kiln change", `,"type":"change"`))
 	h.push("omar", "1", 0, note("a", "Omar's kiln decision", `,"type":"Decision","facts":["Cobalt"],"files_read":["src/glaze.go"]`))
 	h.fill()
 	for filters, want := range map[string][]string{
-		"type:decision":                      {"Dana's old kiln decision", "Omar's kiln decision"},
-		"type:decision type:change":          {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
-		"type:unknown":                       {},
-		"since:2099-12-31":                   {"Dana's kiln change", "Omar's kiln decision"},
-		"since:1h":                           {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
-		"file:glaze.go":                      {"Dana's old kiln decision", "Omar's kiln decision"},
-		"file:src/glaze.go since:2099-12-31": {"Omar's kiln decision"},
-		"type:decision since:2099-12-31":     {"Omar's kiln decision"},
-		"type:decision Dana":                 {"Dana's old kiln decision"},
-		"type:change since:2099-12-31 Omar":  {},
-		"file:glaze.go type:decision Dana":   {"Dana's old kiln decision"},
-		"file:glaze.go type:change":          {},
+		"type:decision":                    {"Dana's old kiln decision", "Omar's kiln decision"},
+		"type:decision type:change":        {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
+		"type:unknown":                     {},
+		"since:1h":                         {"Dana's kiln change", "Omar's kiln decision"},
+		"since:1d":                         {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
+		"file:glaze.go":                    {"Dana's old kiln decision", "Omar's kiln decision"},
+		"file:src/glaze.go since:1h":       {"Omar's kiln decision"},
+		"type:decision since:1h":           {"Omar's kiln decision"},
+		"type:decision Dana":               {"Dana's old kiln decision"},
+		"type:change since:1h Omar":        {},
+		"file:glaze.go type:decision Dana": {"Dana's old kiln decision"},
+		"file:glaze.go type:change":        {},
 	} {
 		// Without a topic, by words and only by meaning.
 		for _, topic := range []string{"", " kiln", " furnace"} {
@@ -680,10 +696,13 @@ func TestAQuestionCanOpenANote(t *testing.T) {
 	h := newHub(t)
 	h.share("dana", []string{"webapp"})
 	h.share("omar", nil)
+	if _, err := h.db.Exec(t.Context(), `UPDATE share SET since = '-infinity'`); err != nil {
+		t.Fatal(err)
+	}
 	session := `,"memory_session_id":"s1"`
 	h.push("omar", "1", 0, note("a", "Of Omar", session))
 	h.push("dana", "1", 0,
-		note("a", "Day of the kiln", session+`,"subtitle":"Before the edit","facts":["Before the edit"]`),
+		strings.Replace(note("a", "Day of the kiln", session+`,"subtitle":"Before the edit","facts":["Before the edit"]`), now, `"created_at_epoch":"1609459200000"`, 1),
 		note("a", "Day of the kiln", session+`,"type":"decision","subtitle":"A subtitle","narrative":"The whole text.",`+
 			`"facts":["One fact"],"files_read":["src/kiln.go"],"files_modified":["src/glaze.go","src/kiln.go"]`),
 		strings.Replace(note("p", "PRIVATE", session), "webapp", "home", 1),
@@ -694,8 +713,8 @@ func TestAQuestionCanOpenANote(t *testing.T) {
 	for i := range 6 {
 		before := note(fmt.Sprint("before", i), fmt.Sprint("Before ", i), session)
 		around = append(around,
-			strings.Replace(before, now, fmt.Sprintf(`"created_at_epoch":"%d"`, 4102444700000+i), 1),
-			note(fmt.Sprint("after", i), fmt.Sprint("After ", i), session))
+			strings.Replace(before, now, fmt.Sprintf(`"created_at_epoch":"%d"`, 1609459100000+i), 1),
+			strings.Replace(note(fmt.Sprint("after", i), fmt.Sprint("After ", i), session), now, fmt.Sprintf(`"created_at_epoch":"%d"`, 1609459200001+i), 1))
 	}
 	h.push("dana", "1", 6, around...)
 	ids := map[string]string{}
@@ -706,7 +725,7 @@ func TestAQuestionCanOpenANote(t *testing.T) {
 	}
 
 	want := `Dana:
-#0 2100-01-01 [decision] Day of the kiln · webapp
+#0 2021-01-01 [decision] Day of the kiln · webapp
   A subtitle
   The whole text.
   - One fact
@@ -714,17 +733,17 @@ func TestAQuestionCanOpenANote(t *testing.T) {
   file:src/kiln.go
 
 In the same session:
-- #0 2099-12-31 [discovery] Before 1
-- #0 2099-12-31 [discovery] Before 2
-- #0 2099-12-31 [discovery] Before 3
-- #0 2099-12-31 [discovery] Before 4
-- #0 2099-12-31 [discovery] Before 5
+- #0 2020-12-31 [discovery] Before 1
+- #0 2020-12-31 [discovery] Before 2
+- #0 2020-12-31 [discovery] Before 3
+- #0 2020-12-31 [discovery] Before 4
+- #0 2020-12-31 [discovery] Before 5
 - #0 is this note
-- #0 2100-01-01 [discovery] After 0
-- #0 2100-01-01 [discovery] After 1
-- #0 2100-01-01 [discovery] After 2
-- #0 2100-01-01 [discovery] After 3
-- #0 2100-01-01 [discovery] After 4
+- #0 2021-01-01 [discovery] After 0
+- #0 2021-01-01 [discovery] After 1
+- #0 2021-01-01 [discovery] After 2
+- #0 2021-01-01 [discovery] After 3
+- #0 2021-01-01 [discovery] After 4
 `
 	opened := ids["Day of the kiln"]
 	for _, question := range []string{"note:" + opened, "#" + opened, "what is note:#" + opened + "?"} {
@@ -790,10 +809,13 @@ func TestTheBriefHasTheBestNoteOfEachSession(t *testing.T) {
 	h := newHub(t)
 	h.share("dana", []string{"webapp", "site"})
 	h.share("omar", nil)
+	if _, err := h.db.Exec(t.Context(), `UPDATE share SET since = '2020-01-01'`); err != nil {
+		t.Fatal(err)
+	}
 	var bodies []string
 	write := func(session, noteType, title string) {
 		id := strconv.Itoa(len(bodies))
-		at := `"created_at_epoch":"` + strconv.Itoa(4102444800000+1000*len(bodies)) + `"`
+		at := `"created_at_epoch":"` + strconv.Itoa(1609459200000+1000*len(bodies)) + `"`
 		bodies = append(bodies, strings.Replace(note(id, title, `,"type":"`+noteType+`","memory_session_id":"`+session+`"`), now, at, 1))
 	}
 	write("other", "decision", "An older decision")
@@ -814,18 +836,16 @@ func TestTheBriefHasTheBestNoteOfEachSession(t *testing.T) {
 	write("fix", "bugfix", "A fix")
 	write("other", "discovery", "The latest of all")
 	write("changes", "decision", "From before the project was shared")
+	bodies[len(bodies)-1] = strings.Replace(bodies[len(bodies)-1], fmt.Sprintf(`"created_at_epoch":"%d"`, 1609459200000+1000*(len(bodies)-1)), `"created_at_epoch":"946684800000"`, 1)
 	write("site", "decision", "Of another project")
 	bodies[len(bodies)-1] = strings.Replace(bodies[len(bodies)-1], "webapp", "site", 1)
 	h.push("dana", "1", 0, bodies...)
-	if _, err := h.db.Exec(t.Context(), `UPDATE observation SET shared_at = NULL WHERE title LIKE 'From before%'`); err != nil {
-		t.Fatal(err)
-	}
 	h.push("omar", "1", 0, note("a", "Omar's own", `,"type":"decision"`))
 	var brief found
 	if err := json.Unmarshal([]byte(h.must(http.MethodGet, "/api/teambrain/brief?project=WebApp/branch", "omar", nil)), &brief); err != nil {
 		t.Fatal(err)
 	}
-	line := regexp.MustCompile(`(?m)^- (\w+): #\d+ 2100-01-01 \[\w+\] (.*)$`)
+	line := regexp.MustCompile(`(?m)^- (\w+): #\d+ 2021-01-01 \[\w+\] (.*)$`)
 	titles := make([]string, 0, 6)
 	for _, shown := range line.FindAllStringSubmatch(brief.Text, -1) {
 		titles = append(titles, shown[1]+": "+shown[2])
@@ -1148,6 +1168,11 @@ func TestNotesFromBeforeThereWereVectorsGetOne(t *testing.T) {
 	}
 	h.fill()
 	equal(t, "titles", []string{"A furnace"}, h.ask("which kiln"))
+	var made int
+	if err := h.db.QueryRow(t.Context(), `SELECT count(*) FROM embedding WHERE vector IS NOT NULL`).Scan(&made); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "both vectors", 2, made)
 }
 
 // Only the nearest notes of each person are looked at. Those that teammates cannot read must not be among them.
@@ -1158,6 +1183,7 @@ func TestHiddenNotesTakeNoPlaceAmongTheNearest(t *testing.T) {
 		hide   func(*hub)
 	}{
 		"never shared":     {[]string{"public"}, func(*hub) {}},
+		"shared elsewhere": {[]string{"public"}, func(*hub) {}},
 		"no longer shared": {[]string{"public", "webapp"}, func(h *hub) { h.share("dana", []string{"public"}) }},
 		"moved to a private project": {[]string{"public", "webapp"}, func(h *hub) {
 			h.push("dana", "1", 1002, `{"kind":"mutation","id":"m","mutation":{"op":"remap_project","where":{"project":"webapp"},"fields":{"project":"home"}}}`)
@@ -1167,6 +1193,16 @@ func TestHiddenNotesTakeNoPlaceAmongTheNearest(t *testing.T) {
 			t.Parallel()
 			h := newHubWith(t, pottery)
 			h.share("dana", tt.shared)
+			if name == "shared elsewhere" {
+				if err := h.store.Add(t.Context(), "Pottery", []string{"dana"}); err != nil {
+					t.Fatal(err)
+				}
+				var id string
+				if err := h.db.QueryRow(t.Context(), `SELECT id::text FROM team WHERE name='Pottery'`).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				h.must("POST", "/api/teambrain/cli/membership", "dana", map[string]any{"team_id": id, "broadcasting": true, "projects": []string{"webapp"}})
+			}
 			bodies := make([]string, 0, 1002)
 			bodies = append(bodies, strings.Replace(note("a", "A furnace and a glaze", ""), "webapp", "public", 1))
 			for i := range 1001 {
@@ -1184,19 +1220,19 @@ func TestHiddenNotesTakeNoPlaceAmongTheNearest(t *testing.T) {
 // Whatever changes what a member shares takes the member's lock. Were one of them to go ahead while the member's
 // access ends, it would share again what was just hidden.
 func TestNothingIsSharedWhileAccessEnds(t *testing.T) {
-	for name, change := range map[string]func(context.Context, *postgres.Store) error{
-		"share": func(ctx context.Context, store *postgres.Store) error {
-			return store.SetShares(ctx, "dana", []string{"webapp"})
+	for name, change := range map[string]func(context.Context, *postgres.Store, string) error{
+		"share": func(ctx context.Context, store *postgres.Store, teamID string) error {
+			return store.SetShares(ctx, "dana", teamID, []string{"webapp"})
 		},
-		"share older notes": func(ctx context.Context, store *postgres.Store) error {
-			_, err := store.ShareOlder(ctx, "dana", 7)
+		"share older notes": func(ctx context.Context, store *postgres.Store, teamID string) error {
+			_, err := store.ShareOlder(ctx, "dana", teamID, 7)
 			return err
 		},
-		"open": func(ctx context.Context, store *postgres.Store) error {
-			_, _, err := store.OpenOlder(ctx, "dana")
+		"open": func(ctx context.Context, store *postgres.Store, _ string) error {
+			_, _, err := store.OpenOlder(ctx, "dana", "")
 			return err
 		},
-		"start": func(ctx context.Context, store *postgres.Store) error {
+		"start": func(ctx context.Context, store *postgres.Store, _ string) error {
 			_, err := store.Migrate(ctx, "")
 			return err
 		},
@@ -1205,40 +1241,34 @@ func TestNothingIsSharedWhileAccessEnds(t *testing.T) {
 			h, ctx := newHub(t), t.Context()
 			h.share("dana", []string{"webapp"})
 			yesterday := strconv.FormatInt(time.Now().Add(-24*time.Hour).UnixMilli(), 10)
-			h.push("dana", "1", 0, note("a", "new", ""), strings.Replace(note("b", "older", ""), "4102444800000", yesterday, 1))
-			// As in a database from before there were vectors.
-			if _, err := h.db.Exec(ctx, `DELETE FROM embedding`); err != nil {
-				t.Fatal(err)
-			}
+			h.push("dana", "1", 0, note("a", "new", ""), strings.Replace(note("b", "older", ""), now, `"created_at_epoch":"`+yesterday+`"`, 1))
 			end, err := h.db.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, statement := range []string{
 				`SELECT pg_advisory_xact_lock(hashtext('dana'))`,
-				`UPDATE member SET active = false WHERE user_id = 'dana'`,
-				`DELETE FROM share`,
-				`UPDATE observation SET shared_at = NULL`,
+				`DELETE FROM membership WHERE user_id = 'dana'`,
 			} {
 				if _, err = end.Exec(ctx, statement); err != nil {
 					t.Fatal(err)
 				}
 			}
 			changed := make(chan error, 1)
-			go func() { changed <- change(ctx, h.store) }()
+			go func() { changed <- change(ctx, h.store, h.teamID) }()
 			h.untilItWaits(end, changed)
 			if err = end.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err = <-changed; err != nil && !errors.Is(err, memory.ErrNotFound) && !errors.Is(err, memory.ErrNotSharing) {
+			if err = <-changed; err != nil && !errors.Is(err, memory.ErrNotFound) && !errors.Is(err, memory.ErrNotSharing) && !errors.Is(err, memory.ErrNotMember) {
 				t.Error(err)
 			}
 			var left string
 			if err = h.db.QueryRow(ctx, `SELECT format('%s shares, %s vectors, %s shared notes', (SELECT count(*) FROM share),
-				(SELECT count(*) FROM embedding), (SELECT count(*) FROM observation WHERE shared_at IS NOT NULL))`).Scan(&left); err != nil {
+				(SELECT count(*) FROM embedding), (SELECT count(*) FROM feed(ARRAY[$1::uuid])))`, h.teamID).Scan(&left); err != nil {
 				t.Fatal(err)
 			}
-			equal(t, "left", "0 shares, 0 vectors, 0 shared notes", left)
+			equal(t, "left", "0 shares, 2 vectors, 0 shared notes", left)
 		})
 	}
 }
@@ -1260,10 +1290,14 @@ func TestTheLatestNotesGetTheirVectorsFirst(t *testing.T) {
 // Joining takes the invite and then the member. Were the others to take them the other way round, each would wait for
 // the other.
 func TestNothingBlocksAJoin(t *testing.T) {
-	for name, change := range map[string]func(context.Context, *postgres.Store) error{
-		"revoke": func(ctx context.Context, store *postgres.Store) error { return store.Revoke(ctx, "omar") },
-		"leave":  func(ctx context.Context, store *postgres.Store) error { return store.Leave(ctx, "omar") },
-		"invite": func(ctx context.Context, store *postgres.Store) error {
+	for name, change := range map[string]func(context.Context, *postgres.Store, string) error{
+		"revoke": func(ctx context.Context, store *postgres.Store, _ string) error {
+			return store.Revoke(ctx, "omar")
+		},
+		"leave": func(ctx context.Context, store *postgres.Store, teamID string) error {
+			return store.Leave(ctx, "omar", teamID)
+		},
+		"invite": func(ctx context.Context, store *postgres.Store, _ string) error {
 			return store.Invite(ctx, memory.Member{ID: "omar", Name: "Omar", Role: "member"}, "third invite")
 		},
 	} {
@@ -1280,9 +1314,9 @@ func TestNothingBlocksAJoin(t *testing.T) {
 				t.Fatal(err)
 			}
 			changed := make(chan error, 1)
-			go func() { changed <- change(ctx, h.store) }()
+			go func() { changed <- change(ctx, h.store, h.teamID) }()
 			h.untilItWaits(join, changed)
-			if _, err = join.Exec(ctx, `SET LOCAL lock_timeout = '2s'; UPDATE member SET active = true WHERE user_id = 'omar'`); err != nil {
+			if _, err = join.Exec(ctx, `SET LOCAL lock_timeout = '2s'; UPDATE member SET token_sha256 = token_sha256 WHERE user_id = 'omar'`); err != nil {
 				t.Errorf("the member is locked: %v", err)
 			}
 			if err = join.Rollback(ctx); err != nil {
@@ -1297,7 +1331,7 @@ func TestNothingBlocksAJoin(t *testing.T) {
 
 func TestServersCanStartTogether(t *testing.T) {
 	h := newHub(t)
-	if _, err := h.db.Exec(t.Context(), `DELETE FROM team`); err != nil {
+	if _, err := h.db.Exec(t.Context(), `DELETE FROM membership; DELETE FROM team`); err != nil {
 		t.Fatal(err)
 	}
 	var servers sync.WaitGroup
@@ -1314,4 +1348,392 @@ func TestServersCanStartTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, "teams", 1, teams)
+}
+
+func TestTeamsReadOnlyTheirShares(t *testing.T) {
+	folder := os.Getenv("MODEL_DIR")
+	if folder == "" && testing.Short() {
+		t.Skip("needs MODEL_DIR")
+	}
+	model, modelErr := embedding.Open(folder)
+	if modelErr != nil {
+		t.Fatal(modelErr)
+	}
+	h := newHubWith(t, model)
+	ctx := t.Context()
+	if err := h.store.Invite(ctx, memory.Member{ID: "ivy", Name: "Ivy", Role: "member"}, "ivy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Join(ctx, "ivy", "token of ivy"); err != nil {
+		t.Fatal(err)
+	}
+	var team string
+	if err := h.store.Add(ctx, "Pottery", []string{"dana", "omar"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.QueryRow(ctx, "SELECT id::text FROM team WHERE name='Pottery'").Scan(&team); err != nil {
+		t.Fatal(err)
+	}
+	h.must("POST", "/api/teambrain/cli/leave", "dana", map[string]any{"team_id": h.teamID})
+	h.must("POST", "/api/teambrain/cli/membership", "dana", map[string]any{"team_id": team, "broadcasting": true, "projects": []string{"webapp"}})
+	h.push("dana", "1", 0, note("a", "Two animals", `,"narrative":"A quokka met another quokka.","files_read":["pottery/plan.ts"]`), entry("b", `{"task":"Glaze","status":"todo"}`))
+	h.fill()
+	private := regexp.MustCompile("Dana|Two animals|Glaze|" + team)
+	for _, query := range []string{"quokka", "two pets that ran into each other", "Dana", "type:discovery", "file:plan.ts", "note:1", "mortgage rates"} {
+		answer := h.must("POST", "/api/teambrain/search", "ivy", map[string]any{"query": query})
+		if private.MatchString(answer) {
+			t.Errorf("private search: %s", answer)
+		}
+	}
+	for _, path := range []string{"/api/teambrain/cli/memories", "/api/teambrain/cli/board", "/api/teambrain/brief?project=webapp", "/api/teambrain/cli/status"} {
+		answer := h.must("GET", path, "ivy", nil)
+		if private.MatchString(answer) {
+			t.Errorf("private read: %s", answer)
+		}
+	}
+	equal(t, "company seats", true, strings.Contains(h.must("GET", "/api/teambrain/cli/status", "ivy", nil), `"seats_used":2`))
+	equal(t, "memories and scopes", `{"memories":[],"next":null,"scopes":[]}`, h.must("GET", "/api/teambrain/cli/memories", "ivy", nil))
+	for _, path := range []string{"/api/teambrain/cli/memories?id=1", "/api/teambrain/cli/board?team_id=" + team} {
+		status, _ := h.call("GET", path, "ivy", nil)
+		equal(t, path, 404, status)
+	}
+	if _, err := h.db.Exec(ctx, `UPDATE observation SET search = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	answer := h.must("POST", "/api/teambrain/search", "omar", map[string]any{"query": "two pets that ran into each other"})
+	if !strings.Contains(answer, "Two animals") {
+		t.Fatal(answer)
+	}
+	hidden := h.must("POST", "/api/teambrain/search", "ivy", map[string]any{"query": "two pets that ran into each other"})
+	if private.MatchString(hidden) {
+		t.Fatal(hidden)
+	}
+}
+
+func TestUpgradeKeepsHiddenNotesPrivate(t *testing.T) {
+	for _, hidden := range []string{"none", "note", "entry"} {
+		t.Run(hidden, func(t *testing.T) {
+			h := newHub(t)
+			ctx := t.Context()
+			_, err := h.db.Exec(ctx, `
+				DROP SCHEMA public CASCADE; CREATE SCHEMA public;
+				CREATE EXTENSION vector;
+				CREATE TABLE team(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),name text NOT NULL);
+				CREATE TABLE member(user_id text PRIMARY KEY,display_name text NOT NULL,role text NOT NULL DEFAULT 'member',
+					token_sha256 text UNIQUE,active boolean NOT NULL DEFAULT true);
+				CREATE TABLE share(user_id text NOT NULL REFERENCES member,project_key text NOT NULL,
+					since timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(user_id,project_key));
+				CREATE SEQUENCE feed_id;
+				CREATE TABLE observation(id bigint PRIMARY KEY DEFAULT nextval('feed_id'),user_id text NOT NULL REFERENCES member,
+					doc_id text NOT NULL,memory_session_id text,project text NOT NULL,project_key text NOT NULL,merged_into_project text,
+					type text NOT NULL,title text NOT NULL,narrative text,created_at timestamptz NOT NULL,shared_at timestamptz,
+					search tsvector,UNIQUE(user_id,doc_id));
+				CREATE TABLE work_entry(id bigint PRIMARY KEY DEFAULT nextval('feed_id'),user_id text NOT NULL REFERENCES member,
+					doc_id text NOT NULL,project text NOT NULL,project_key text NOT NULL,list_name text NOT NULL,fields jsonb NOT NULL,
+					created_at timestamptz NOT NULL,shared_at timestamptz,UNIQUE(user_id,doc_id));
+				CREATE TABLE embedding(note_id bigint PRIMARY KEY REFERENCES observation ON DELETE CASCADE,user_id text NOT NULL,
+					vector halfvec(384),bits bit(384) GENERATED ALWAYS AS (binary_quantize(vector)::bit(384)) STORED);
+				CREATE VIEW feed AS SELECT o.*,m.display_name FROM observation o JOIN member m USING(user_id)
+					WHERE active AND shared_at IS NOT NULL;
+				CREATE FUNCTION filtered(timestamptz,text[],text[]) RETURNS SETOF feed LANGUAGE sql STABLE AS $$ SELECT * FROM feed $$;
+				CREATE VIEW work_feed AS SELECT w.*,m.display_name FROM work_entry w JOIN member m USING(user_id)
+					WHERE active AND shared_at IS NOT NULL;
+				INSERT INTO team(id,name) VALUES ('`+h.teamID+`','Test team');
+				INSERT INTO member(user_id,display_name,token_sha256) VALUES
+					('dana','Dana',encode(sha256('token of dana'),'hex')),('omar','Omar',encode(sha256('token of omar'),'hex'));
+				INSERT INTO member(user_id,display_name,token_sha256,active) VALUES ('ivy','Ivy',encode(sha256('token of ivy'),'hex'),false);
+ INSERT INTO share VALUES ('dana','webapp','2000-01-01');
+				INSERT INTO observation(user_id,doc_id,project,project_key,type,title,created_at,shared_at) VALUES
+					('dana','a','webapp','webapp','discovery','Older','2020-01-01',now()),
+					('dana','b','webapp','webapp','discovery','Middle','2021-01-01',now()),
+					('dana','c','webapp','webapp','discovery','Latest','2022-01-01',now());
+				INSERT INTO embedding(note_id,user_id,vector) SELECT id,user_id,array_fill(1::real,ARRAY[384])::halfvec(384) FROM observation;
+                INSERT INTO work_entry(user_id,doc_id,project,project_key,list_name,fields,created_at,shared_at)
+                    VALUES ('dana','w','webapp','webapp','pottery','{"task":"Shape a bowl"}','2021-06-01',now());
+			`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"Latest", "Middle", "Older"}
+			cutoff := "2000-01-01"
+			switch hidden {
+			case "note":
+				if _, err = h.db.Exec(ctx, `UPDATE observation SET shared_at=NULL WHERE doc_id='b'; DELETE FROM embedding WHERE note_id=2`); err != nil {
+					t.Fatal(err)
+				}
+				cutoff = "2021-01-01 00:00:00.000001"
+				want = []string{"Latest"}
+			case "entry":
+				if _, err = h.db.Exec(ctx, `UPDATE work_entry SET shared_at=NULL`); err != nil {
+					t.Fatal(err)
+				}
+				cutoff = "2021-06-01 00:00:00.000001"
+				want = []string{"Latest"}
+			}
+			for range 2 {
+				team, migrateErr := h.store.Migrate(ctx, "other")
+				if migrateErr != nil {
+					t.Fatal(migrateErr)
+				}
+				equal(t, "company", h.teamID, team.ID)
+				equal(t, "visible", want, h.titles())
+				var same bool
+				if err = h.db.QueryRow(ctx, `SELECT since=$1::timestamptz FROM share`, cutoff).Scan(&same); err != nil {
+					t.Fatal(err)
+				}
+				equal(t, "cutoff", true, same)
+				status, _ := h.call("GET", "/internal/verify", "ivy", nil)
+				equal(t, "inactive token", 401, status)
+				equal(t, "inactive status", `{"teams":[]}`, h.must("GET", "/api/teambrain/cli/status", "ivy", nil))
+				if err = h.db.QueryRow(ctx, `SELECT vector = array_fill(1::real,ARRAY[384])::halfvec(384) FROM embedding WHERE note_id=1`).Scan(&same); err != nil {
+					t.Fatal(err)
+				}
+				equal(t, "old vector", true, same)
+				board := h.must("GET", "/api/teambrain/cli/board", "omar", nil)
+				equal(t, "work entry visible", hidden != "entry", strings.Contains(board, "Shape a bowl"))
+				var notes, shares, members, vectors int
+				if err = h.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM observation),(SELECT count(*) FROM share),
+					(SELECT count(*) FROM member),(SELECT count(*) FROM embedding)`).Scan(&notes, &shares, &members, &vectors); err != nil {
+					t.Fatal(err)
+				}
+				equal(t, "kept", []int{3, 1, 3, 3}, []int{notes, shares, members, vectors})
+			}
+		})
+	}
+}
+
+func TestSharingWithTwoTeams(t *testing.T) {
+	h := newHub(t)
+	ctx := t.Context()
+	if err := h.store.Add(ctx, "Pottery", []string{"dana", "omar", "dana"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.Add(ctx, "Pottery", []string{"dana", "omar"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.Add(ctx, "Unknown", []string{"dana", "ivy"}); err == nil || !strings.Contains(err.Error(), "ivy") {
+		t.Fatalf("unknown person: %v", err)
+	}
+	var unknown bool
+	if err := h.db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM team WHERE name='Unknown')`).Scan(&unknown); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "no team after unknown member", false, unknown)
+	var team string
+	if err := h.db.QueryRow(ctx, `SELECT id::text FROM team WHERE name='Pottery'`).Scan(&team); err != nil {
+		t.Fatal(err)
+	}
+	share := func(id string, projects any) {
+		h.must("POST", "/api/teambrain/cli/membership", "dana", map[string]any{"team_id": id, "broadcasting": true, "projects": projects})
+	}
+	share(h.teamID, []string{"webapp"})
+	share(team, []string{"webapp"})
+	var status struct {
+		Teams []struct {
+			ID       string   `json:"id"`
+			Seats    int      `json:"seats_used"`
+			Projects []string `json:"projects"`
+		} `json:"teams"`
+	}
+	if err := json.Unmarshal([]byte(h.must("GET", "/api/teambrain/cli/status", "dana", nil)), &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Teams) != 2 {
+		t.Fatalf("status: %+v", status)
+	}
+	equal(t, "oldest first", h.teamID, status.Teams[0].ID)
+	equal(t, "second team", team, status.Teams[1].ID)
+	equal(t, "seats", 2, status.Teams[1].Seats)
+	equal(t, "projects", []string{"webapp"}, status.Teams[1].Projects)
+	written := strconv.FormatInt(time.Now().UnixMilli()+1, 10)
+	time.Sleep(3 * time.Millisecond)
+	h.push("dana", "1", 0, strings.Replace(note("a", "Kiln", ""), now, `"created_at_epoch":"`+written+`"`, 1))
+	equal(t, "company", []string{"Kiln"}, h.find("team_id="+h.teamID))
+	equal(t, "pottery", []string{"Kiln"}, h.find("team_id="+team))
+	equal(t, "union", []string{"Kiln"}, h.titles())
+	share(team, []string{})
+	equal(t, "company", []string{"Kiln"}, h.find("team_id="+h.teamID))
+	equal(t, "pottery", []string{}, h.find("team_id="+team))
+	share(team, []string{"webapp"})
+	equal(t, "sharing again", []string{}, h.find("team_id="+team))
+	filled := h.must("POST", "/api/teambrain/cli/backfill", "dana", map[string]any{"team_id": team, "days": 1})
+	if !strings.Contains(filled, `"copied":1`) || !strings.Contains(filled, `"truncated":false`) {
+		t.Fatal(filled)
+	}
+	again := h.must("POST", "/api/teambrain/cli/backfill", "dana", map[string]any{"team_id": team, "days": 1})
+	if !strings.Contains(again, `"copied":0`) {
+		t.Fatal(again)
+	}
+	equal(t, "backfill", []string{"Kiln"}, h.find("team_id="+team))
+	h.must("POST", "/api/teambrain/cli/leave", "dana", map[string]any{"team_id": team})
+	equal(t, "company after leaving", []string{"Kiln"}, h.find("team_id="+h.teamID))
+	equal(t, "pottery after leaving", []string{}, h.find("team_id="+team))
+	if err := h.store.Add(ctx, "Pottery", []string{"dana"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.Remove(ctx, "Pottery", "dana"); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "company after remove", []string{"Kiln"}, h.find("team_id="+h.teamID))
+	if err := h.store.Remove(ctx, "Test team", "dana"); err == nil || !strings.Contains(err.Error(), "revoke") {
+		t.Fatalf("last team: %v", err)
+	}
+}
+
+func TestSharingAgainKeepsFutureDatedNotesPrivate(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", []string{"webapp"})
+	h.push("dana", "1", 0, strings.Replace(note("a", "Clock ahead", ""), now, `"created_at_epoch":"4102444800000"`, 1))
+	equal(t, "shared", []string{"Clock ahead"}, h.titles())
+	h.share("dana", []string{})
+	h.share("dana", []string{"webapp"})
+	equal(t, "taken back", []string{}, h.titles())
+}
+
+func TestTeamMustBeNamedForChanges(t *testing.T) {
+	h := newHub(t)
+	if err := h.store.Add(t.Context(), "Pottery", []string{"dana"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"membership", "backfill", "leave"} {
+		for _, query := range []string{"", "?team_id=another"} {
+			change := map[string]any{"broadcasting": true, "projects": []string{"webapp"}, "days": 1}
+			if query != "" {
+				change["team_id"] = h.teamID
+			}
+			status, body := h.call("POST", "/api/teambrain/cli/"+path+query, "dana", change)
+			equal(t, path+query, 400, status)
+			if !strings.Contains(body, "team_required") {
+				t.Error(body)
+			}
+		}
+	}
+}
+
+func TestClockAheadAndLongPrivateType(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	h.push("dana", "1", 0, strings.Replace(note("a", "Clock ahead", ""), now, `"created_at_epoch":"4102444800000"`, 1), note("b", "Private", `,"type":"`+strings.Repeat("x", 110)+`sensitive"`), strings.Replace(entry("w", `{"task":"Shape bowl"}`), now, `"created_at_epoch":"4102444800000"`, 1))
+	var future int
+	if err := h.db.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM observation WHERE created_at > now()) + (SELECT count(*) FROM work_entry WHERE created_at > now())`).Scan(&future); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "future", 0, future)
+	equal(t, "visible", []string{"Clock ahead"}, h.titles())
+}
+
+func TestOpenUnknownTeam(t *testing.T) {
+	h := newHub(t)
+	_, _, err := h.store.OpenOlder(t.Context(), "dana", "Pottery")
+	if !errors.Is(err, memory.ErrNotFound) || !strings.Contains(err.Error(), "Pottery") {
+		t.Errorf("unknown team: %v", err)
+	}
+}
+
+func TestInviteWaitsForMember(t *testing.T) {
+	h := newHub(t)
+	tx, err := h.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(t.Context())
+	if _, err = tx.Exec(t.Context(), `SELECT pg_advisory_xact_lock(hashtext('dana'))`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- h.store.Invite(t.Context(), memory.Member{ID: "dana", Name: "Dana", Role: "owner"}, "new invite")
+	}()
+	h.untilItWaits(tx, done)
+	if len(done) > 0 {
+		t.Error("invite did not wait for member")
+	}
+	if err = tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTeamHeaders(t *testing.T) {
+	h := newHub(t)
+	if err := h.store.Add(t.Context(), "Pottery", []string{"dana"}); err != nil {
+		t.Fatal(err)
+	}
+	var team string
+	if err := h.db.QueryRow(t.Context(), `SELECT id::text FROM team WHERE name='Pottery'`).Scan(&team); err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{"Authorization": {"Bearer token of dana"}, "X-User-Id": {"dana"}}
+	path := "/api/teambrain/cli/board"
+	_, _, headers := h.sendWithHeaders("GET", path, header, nil)
+	equal(t, "union header", "", headers.Get("X-Cmem-Team-Id"))
+	_, _, headers = h.sendWithHeaders("GET", path+"?team_id="+team, header, nil)
+	equal(t, "named header", team, headers.Get("X-Cmem-Team-Id"))
+	status, _, headers := h.sendWithHeaders("POST", "/api/teambrain/cli/membership?team_id=", header, map[string]any{"team_id": team, "broadcasting": true, "projects": []string{"webapp"}})
+	equal(t, "body team", 200, status)
+	equal(t, "body header", team, headers.Get("X-Cmem-Team-Id"))
+	header.Set("Authorization", "Bearer token of omar")
+	header.Set("X-User-Id", "omar")
+	status, body, headers := h.sendWithHeaders("GET", path+"?team_id="+team, header, nil)
+	unknownStatus, unknownBody, unknownHeaders := h.sendWithHeaders("GET", path+"?team_id=00000000-0000-0000-0000-000000000000", header, nil)
+	equal(t, "refused", 404, status)
+	equal(t, "same status", status, unknownStatus)
+	// The two fields of a refusal come in any order.
+	equal(t, "same body", []bool{true, true}, []bool{strings.Contains(body, "not_a_member"), strings.Contains(unknownBody, "not_a_member")})
+	equal(t, "same length", len(body), len(unknownBody))
+	headers.Del("Date")
+	unknownHeaders.Del("Date")
+	equal(t, "same headers", headers, unknownHeaders)
+}
+
+func TestOpenOlderInOneTeam(t *testing.T) {
+	h := newHub(t)
+	ctx := t.Context()
+	h.push("dana", "1", 0, note("a", "Old bowl", ""), entry("b", `{"task":"Shape bowl","status":"todo"}`))
+	if err := h.store.Add(ctx, "Pottery", []string{"dana", "omar"}); err != nil {
+		t.Fatal(err)
+	}
+	var team string
+	if err := h.db.QueryRow(ctx, `SELECT id::text FROM team WHERE name='Pottery'`).Scan(&team); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{h.teamID, team} {
+		h.must("POST", "/api/teambrain/cli/membership", "dana", map[string]any{"team_id": id, "broadcasting": true, "projects": []string{"webapp"}})
+	}
+	notes, entries, err := h.store.OpenOlder(ctx, "dana", "Pottery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "opened", []int64{1, 1}, []int64{notes, entries})
+	equal(t, "company", []string{}, h.find("team_id="+h.teamID))
+	equal(t, "pottery", []string{"Old bowl"}, h.find("team_id="+team))
+	for _, id := range []string{h.teamID, team} {
+		board := h.must("GET", "/api/teambrain/cli/board?team_id="+id, "omar", nil)
+		equal(t, "board "+id, id == team, strings.Contains(board, "Shape bowl"))
+	}
+}
+
+func TestFeedInlines(t *testing.T) {
+	h := newHub(t)
+	for _, query := range []string{
+		`EXPLAIN SELECT id FROM feed(ARRAY[$1::uuid])`,
+		`EXPLAIN SELECT id FROM feed(ARRAY[$1::uuid], NULL, NULL, ARRAY['glaze.go'])`,
+	} {
+		rows, err := h.db.Query(t.Context(), query, h.teamID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := strings.Join(lines, "\n")
+		t.Log(plan)
+		if strings.Contains(plan, "Function Scan on feed") {
+			t.Fatal("feed did not inline")
+		}
+		equal(t, "file filter", strings.Contains(query, "glaze.go"), strings.Contains(plan, "detail"))
+	}
 }

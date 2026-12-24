@@ -83,7 +83,7 @@ func (s *Store) Migrate(ctx context.Context, teamName string) (memory.Team, erro
 		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
 			return fmt.Errorf("applying the schema: %w", err)
 		}
-		err := tx.QueryRow(ctx, `SELECT id::text, name FROM team LIMIT 1`).Scan(&team.ID, &team.Name)
+		err := tx.QueryRow(ctx, `SELECT id::text, name FROM team ORDER BY created_at, id LIMIT 1`).Scan(&team.ID, &team.Name)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(ctx, `INSERT INTO team (name) VALUES ($1) RETURNING id::text, name`, teamName).
 				Scan(&team.ID, &team.Name)

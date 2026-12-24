@@ -115,9 +115,11 @@ func applyChange(ctx context.Context, tx pgx.Tx, memberID string, change *memory
 func saveNote(ctx context.Context, tx pgx.Tx, memberID string, note *memory.Draft) error {
 	_, err := tx.Exec(ctx, `
 		WITH saved AS (INSERT INTO observation (user_id, doc_id, memory_session_id, project, project_key, merged_into_project,
-			type, title, narrative, created_at, search, shared_at)
-		VALUES ($1, $2, NULLIF($3, ''), $4, $5, NULLIF($6, ''), left(lower($7), 100), $8, NULLIF($9, ''), $10, to_tsvector('english', $11),
-			(SELECT now() FROM share WHERE user_id = $1 AND project_key IN ($5, '*') AND since <= $10 LIMIT 1))
+			type, title, narrative, created_at, search)
+		VALUES ($1, $2, NULLIF($3, ''), $4, $5, NULLIF($6, ''), 
+			-- A private marker after the cut would be lost.
+			CASE WHEN private_type(lower($7)) AND NOT private_type(left(lower($7), 100)) THEN 'sensitive' ELSE left(lower($7), 100) END,
+			$8, NULLIF($9, ''), least($10, now()), to_tsvector('english', $11))
 		ON CONFLICT (user_id, doc_id) DO UPDATE SET
 			project = EXCLUDED.project, project_key = EXCLUDED.project_key,
 			merged_into_project = EXCLUDED.merged_into_project, type = EXCLUDED.type, title = EXCLUDED.title,
@@ -136,9 +138,8 @@ func saveEntry(ctx context.Context, tx pgx.Tx, memberID string, entry *memory.En
 		return fmt.Errorf("encoding the fields: %w", err)
 	}
 	_, err = tx.Exec(ctx, `
-		INSERT INTO work_entry (user_id, doc_id, project, project_key, list_name, fields, created_at, shared_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7,
-			(SELECT now() FROM share WHERE user_id = $1 AND project_key IN ($4, '*') AND since <= $7 LIMIT 1))
+		INSERT INTO work_entry (user_id, doc_id, project, project_key, list_name, fields, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, least($7, now()))
 		ON CONFLICT (user_id, doc_id) DO UPDATE SET
 			project = EXCLUDED.project, project_key = EXCLUDED.project_key, fields = EXCLUDED.fields`,
 		memberID, entry.DocID, entry.Project, memory.ProjectKey(entry.Project), entry.List, string(fields), entry.WrittenAt)

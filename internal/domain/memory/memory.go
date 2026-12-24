@@ -9,6 +9,8 @@ import (
 )
 
 var (
+	// ErrNotMember means the member is outside the team.
+	ErrNotMember = errors.New("not a member")
 	// ErrUnauthorized means the token and the member do not belong together.
 	ErrUnauthorized = errors.New("unauthorized")
 	// ErrNotFound means there is no such note, or the asker may not know of it.
@@ -35,7 +37,7 @@ type Member struct {
 	ID     string
 	Name   string
 	Role   string
-	Active bool
+	Teams  []Team
 	Shares bool
 }
 
