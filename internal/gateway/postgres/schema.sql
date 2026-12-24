@@ -93,8 +93,7 @@ CREATE INDEX IF NOT EXISTS embedding_waiting ON embedding (note_id) WHERE vector
 
 CREATE OR REPLACE FUNCTION queue_vector() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF NEW.shared_at IS NOT NULL
-    AND EXISTS (SELECT FROM share WHERE user_id = NEW.user_id AND project_key IN (NEW.project_key, '*')) THEN
+  IF EXISTS (SELECT FROM feed WHERE id = NEW.id) THEN
     INSERT INTO embedding (note_id, user_id) VALUES (NEW.id, NEW.user_id)
     ON CONFLICT (note_id) DO UPDATE SET vector = NULL
       WHERE (OLD.title, OLD.narrative) IS DISTINCT FROM (NEW.title, NEW.narrative);
@@ -103,7 +102,7 @@ BEGIN
   END IF;
   RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER queue_vector AFTER INSERT OR UPDATE OF title, narrative, project_key, shared_at ON observation
+CREATE OR REPLACE TRIGGER queue_vector AFTER INSERT OR UPDATE OF type, title, narrative, project_key, shared_at ON observation
   FOR EACH ROW EXECUTE FUNCTION queue_vector();
 
 CREATE TABLE IF NOT EXISTS work_entry (
@@ -120,11 +119,12 @@ CREATE TABLE IF NOT EXISTS work_entry (
 );
 
 -- Both views name their columns: replacing one fails when a new table column lands before display_name.
+-- The three types are how claude-mem marks a note about how its author felt, or one with something sensitive in it.
 CREATE OR REPLACE VIEW feed AS
   SELECT o.id, o.user_id, o.doc_id, o.memory_session_id, o.project, o.project_key, o.merged_into_project,
     o.type, o.title, o.narrative, o.created_at, o.shared_at, o.search, m.display_name
   FROM observation o JOIN member m USING (user_id)
-  WHERE m.active AND o.shared_at IS NOT NULL
+  WHERE m.active AND o.shared_at IS NOT NULL AND o.type NOT IN ('frustration', 'emotional_signal', 'sensitive')
     AND EXISTS (SELECT 1 FROM share s WHERE s.user_id = o.user_id AND s.project_key IN (o.project_key, '*'));
 
 -- The notes teammates can read, written since $1, of one of the types $2 and with one of the files $3. Null matches

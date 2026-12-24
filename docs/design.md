@@ -35,7 +35,9 @@ package under `delivery/`.
 
 A note has an author, a project, a type, a title, a text, a time, and the session it was written in. It is private
 until its author shares the project. Every read goes through the view `feed`, which holds shared notes of active
-members only, so a query cannot forget the rule.
+members only, so a query cannot forget the rule. The same view leaves out the types `frustration`, `emotional_signal`
+and `sensitive`, which claude-mem gives to notes about how a person felt or with something sensitive in them. Those stay
+with their author, also in a shared project.
 
 A subtitle, the facts and the files a note read or changed are kept beside it in the table `detail`: a search reads
 whole rows of notes to score them, and wider rows would slow it. The files it read and the ones it changed are one list,

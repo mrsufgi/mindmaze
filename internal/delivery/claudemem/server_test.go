@@ -744,6 +744,35 @@ In the same session:
 	equal(t, "a note from before there were details", []string{"Day of the kiln"}, h.ask("note:"+opened))
 }
 
+// How a person felt, and what a client marked as sensitive, stays with its author, however the project is shared.
+func TestNotesAboutThePersonStayPrivate(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	session := `,"memory_session_id":"s1"`
+	h.push("dana", "1", 0,
+		note("a", "A furnace", session),
+		note("b", "PRIVATE furnace 1", session+`,"type":"frustration"`),
+		note("c", "PRIVATE furnace 2", session+`,"type":"emotional_signal"`),
+		note("d", "PRIVATE furnace 3", session+`,"type":"Sensitive"`),
+		note("e", "PRIVATE furnace 4", session),
+		note("e", "PRIVATE furnace 4", session+`,"type":"frustration"`))
+	h.fill()
+	shared := []string{"A furnace"}
+	equal(t, "list", shared, h.titles())
+	equal(t, "by words", shared, h.ask("furnace"))
+	equal(t, "by meaning", shared, h.ask("which kiln"))
+	equal(t, "by name", shared, h.ask("Dana"))
+	equal(t, "by type", []string{}, h.ask("type:frustration"))
+	var private string
+	var vectors int
+	if err := h.db.QueryRow(t.Context(), `SELECT (SELECT max(id)::text FROM observation), (SELECT count(*) FROM embedding)`).
+		Scan(&private, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "opened", []string{}, h.ask("note:"+private))
+	equal(t, "vectors", 1, vectors)
+}
+
 // A type is any text, so one can be longer than an index takes.
 func TestANoteOfAnOddTypeIsSaved(t *testing.T) {
 	h := newHub(t)

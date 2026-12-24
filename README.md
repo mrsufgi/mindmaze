@@ -36,7 +36,8 @@ mindmaze revoke dana              # ends the access and hides the notes
 ```
 
 A person joins with `CMEM_PRO_ORIGIN=<PUBLIC_URL> npx claude-mem teambrain join <link>` and chooses which projects to
-share. Nothing is shared before that.
+share. Nothing is shared before that. Notes of the types `frustration`, `emotional_signal` and `sensitive` are never shown
+to others.
 
 ## Ask it
 
