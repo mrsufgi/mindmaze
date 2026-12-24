@@ -56,10 +56,27 @@ CREATE TABLE IF NOT EXISTS observation (
   UNIQUE (user_id, doc_id)
 );
 CREATE INDEX IF NOT EXISTS observation_search ON observation USING gin (search);
-CREATE INDEX IF NOT EXISTS observation_recent ON observation (project_key, created_at DESC) WHERE shared_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS observation_project_recent ON observation (project_key, user_id, created_at DESC)
+  INCLUDE (id, type) WHERE shared_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS observation_member_recent ON observation (user_id, created_at DESC) WHERE shared_at IS NOT NULL;
 -- A remap finds notes by project, by session or by both.
 CREATE INDEX IF NOT EXISTS observation_project_session ON observation (user_id, project, memory_session_id);
+
+-- The last part of every path in lower case. An index takes no key of more than 2,700 bytes.
+CREATE OR REPLACE FUNCTION file_names(paths text[]) RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+  SELECT array_agg(left(lower(regexp_replace(path, '^.*/', '')), 255)) FROM unnest(paths) path
+$$;
+
+-- What a search does not score, kept out of observation because wider rows would slow it. Holds private notes too:
+-- read it only for notes of the feed view.
+CREATE TABLE IF NOT EXISTS detail (
+  note_id bigint PRIMARY KEY REFERENCES observation ON DELETE CASCADE,
+  subtitle text,
+  facts text[],
+  files text[],
+  names text[] GENERATED ALWAYS AS (file_names(files)) STORED
+);
+CREATE INDEX IF NOT EXISTS detail_names ON detail USING gin (names);
 
 -- One row per note teammates can read, so that hidden notes take no place among the nearest ones. A search reads
 -- every row of its index, and the notes themselves would make that slow.
@@ -109,6 +126,17 @@ CREATE OR REPLACE VIEW feed AS
   FROM observation o JOIN member m USING (user_id)
   WHERE m.active AND o.shared_at IS NOT NULL
     AND EXISTS (SELECT 1 FROM share s WHERE s.user_id = o.user_id AND s.project_key IN (o.project_key, '*'));
+
+-- The notes teammates can read, written since $1, of one of the types $2 and with one of the files $3. Null matches
+-- every note. A path is matched from its end, as people keep a project in different places: a/b.go finds /srv/a/b.go
+-- and not /srv/aa/b.go.
+CREATE OR REPLACE FUNCTION filtered(timestamptz, text[], text[]) RETURNS SETOF feed LANGUAGE sql STABLE AS $$
+  SELECT * FROM feed
+  WHERE ($1 IS NULL OR created_at >= $1) AND ($2 IS NULL OR type = ANY ($2)) AND ($3 IS NULL OR id IN (
+    -- With names alone the index has the answer. Only a folder needs a look at the whole path.
+    SELECT note_id FROM detail WHERE names && file_names($3) AND (file_names($3) @> $3 OR EXISTS (
+      SELECT FROM unnest(files) had, unnest($3) asked WHERE right('/' || lower(had), length(asked) + 1) = '/' || asked))))
+$$;
 
 -- Queues the notes from before there were vectors, once. No note changes meanwhile: making the trigger locked them.
 INSERT INTO embedding (note_id, user_id) SELECT id, user_id FROM feed WHERE NOT EXISTS (SELECT FROM embedding);

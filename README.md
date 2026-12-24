@@ -38,6 +38,23 @@ mindmaze revoke dana              # ends the access and hides the notes
 A person joins with `CMEM_PRO_ORIGIN=<PUBLIC_URL> npx claude-mem teambrain join <link>` and chooses which projects to
 share. Nothing is shared before that.
 
+## Ask it
+
+An agent asks with the client's tool `team_search`. A question is plain words, and these words narrow it:
+
+| In the question                           | Finds                                                                |
+| ----------------------------------------- | -------------------------------------------------------------------- |
+| `Dana`                                    | Notes of that person                                                 |
+| `file:share.go`, `file:postgres/share.go` | Notes that read or changed the file, in anyone's copy of the project |
+| `since:24h`, `since:7d`, `since:2w`       | Notes written since then                                             |
+| `since:2026-12-01`                        | Notes written since midnight UTC of that day                         |
+| `type:decision`                           | Notes of that type                                                   |
+| `note:123`, or only `#123`                | The whole note, its files, and what its session wrote around it      |
+
+They combine: `Dana type:decision since:2w cache`. Of several people, files or types one is enough. Without other words
+the answer is the latest notes that match. The answer says how the filters were read. A word that only looks like a
+filter, such as a URL, is searched for like any other.
+
 ## Test it
 
 Go needs a C compiler, for the library that runs the model.

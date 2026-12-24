@@ -66,9 +66,13 @@ type Draft struct {
 	MergedInto string
 	Type       string
 	Title      string
+	Subtitle   string
 	Narrative  string
-	Words      string
-	WrittenAt  time.Time
+	Facts      []string
+	// Files are the paths the author's session read or changed for the note.
+	Files     []string
+	Words     string
+	WrittenAt time.Time
 }
 
 // EntryDraft is one write to a work list as its author's client sends it.
@@ -118,7 +122,7 @@ type Page struct {
 	Changes  []Change
 }
 
-// maxWords is what one note adds to the word index, in UTF-16 units. Postgres takes no more than 1 MB of text.
+// maxWords is what one note adds to the word index, in units. Postgres takes no more than 1 MB of text.
 const maxWords = 200_000
 
 // SearchWords is the text a note is found by.

@@ -37,6 +37,11 @@ A note has an author, a project, a type, a title, a text, a time, and the sessio
 until its author shares the project. Every read goes through the view `feed`, which holds shared notes of active
 members only, so a query cannot forget the rule.
 
+A subtitle, the facts and the files a note read or changed are kept beside it in the table `detail`: a search reads
+whole rows of notes to score them, and wider rows would slow it. The files it read and the ones it changed are one list,
+as a question about a file wants both. Notes saved before there was this table have no details until their author's
+client uploads them again.
+
 ## Vectors
 
 - Each note teammates can read has one vector, made from the first 900 characters of its title and text by
@@ -57,8 +62,18 @@ members only, so a query cannot forget the rule.
 3. The places in the two lists are added up, so their scores need not be comparable.
 4. The answer is grouped by person. Everyone with a good note is in it, and it names who has none.
 
-All of it is one query, `search.sql`. There is no index over the vectors: reading the bits of every note needs no tuning,
-and an index that skips notes can miss those of the one person asked about.
+A question can hold filters: `file:`, `since:` and `type:`. The function `filtered` in `schema.sql` is the view `feed`
+with the filters applied, so the search and the list of the latest notes cannot disagree about them. They apply before
+each person's 1,000 notes are picked, or a rare note would never be among them. `file:` matches the end of a path at a
+slash, because two people keep one project in different places. The index holds the last part of each path, and only a
+question that names a folder compares whole paths. The answer says how the filters were read, so that an agent sees when
+one was misread.
+
+`note:` shows one note with all its details and up to five notes that its session wrote before and after it. When that
+is longer than the client accepts, the note's own text is cut last.
+
+The search is one query, `search.sql`. There is no index over the vectors: reading the bits of every note needs no
+tuning, and an index that skips notes can miss those of the one person asked about.
 
 Measured on 113 private questions, each written from one note, over about 800,000 notes on 2 processors. The answer
 counts when the first ten work sessions in it include the one the note is from. Agent words are the same questions as
@@ -76,6 +91,30 @@ Comparing the whole vectors of all notes instead of their bits answers no better
 Naming a member in the question narrows it to their notes. The agent that asks gets better answers when it adds likely
 synonyms to the question.
 
+A filter that leaves few notes costs nothing or makes a search faster, and one that leaves many makes it up to three
+times slower. The same 2 processors and number of notes, with made-up lists of files, median of four questions each:
+
+| Filter                              | Alone   | With a topic, by words | With a topic, both |
+| ----------------------------------- | ------- | ---------------------- | ------------------ |
+| None                                |         | 0.4 s                  | 0.5 s              |
+| `since:7d` (few of the notes)       | 0.04 s  | 0.2 s                  | 0.3 s              |
+| `since:90d` (nearly all)            | 0.23 s  | 0.8 s                  | 1.2 s              |
+| `type:decision` (few)               | 0.10 s  | 0.3 s                  | 0.5 s              |
+| `type:discovery` (most)             |         | 0.7 s                  | 1.1 s              |
+| `file:` in 266 notes                | 0.11 s  | 0.2 s                  | 0.2 s              |
+| `file:` in 17,000 notes             | 0.13 s  | 0.3 s                  | 0.5 s              |
+| `file:` in 195,000 notes            | 0.28 s  | 0.9 s                  | 1.1 s              |
+| One that no note passes             | 0.09 s  | 0.07 s                 | 0.12 s             |
+
+Opening a note takes 5 ms, and 45 ms in a session of tens of thousands of notes.
+
+## The session brief
+
+A session starts with one line for each of the 6 latest sessions every teammate had in the project: its latest decision,
+or else its latest change, or else its latest discovery. When the lines do not fit, the oldest one of whoever has the
+most goes first, so a busy person does not push the others out. It looks at each teammate's latest 10,000 notes in the
+project, which takes 75 ms. A session longer than that can hide older ones and its own early decision.
+
 ## Teams
 
 Today there is one team. claude-mem's client can already belong to several and chooses the shared projects per team, so
@@ -85,7 +124,7 @@ groups inside a company are teams: a member, a sharing choice and a note's visib
 
 1. Done: the Go server with everything the claude-mem client needs, and word search.
 2. Done: vectors, and the search that merges words and meaning.
-3. Filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
+3. Done: filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
 4. Teams inside a company.
 5. A plain HTTP and MCP adapter for other memory engines.
 

@@ -7,7 +7,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype/zeronull"
@@ -31,15 +33,18 @@ func (s *Store) Ask(ctx context.Context, text string, limit int) (memory.Answer,
 	if err != nil {
 		return memory.Answer{}, err
 	}
-	question := memory.ParseQuestion(text, members)
+	question := memory.ParseQuestion(text, members, time.Now())
+	if question.NoteID > 0 {
+		return s.whole(ctx, question.NoteID)
+	}
 	var hasWords bool
 	if err = s.pool.QueryRow(ctx, `SELECT numnode(plainto_tsquery('english', $1)) > 0`, question.Topic).
 		Scan(&hasWords); err != nil {
 		return memory.Answer{}, fmt.Errorf("reading the question: %w", err)
 	}
 	if !hasWords {
-		newest, listErr := s.newest(ctx, question.NamedIDs(), limit)
-		return memory.Answer{Notes: newest}, listErr
+		newest, listErr := s.newest(ctx, question, limit)
+		return memory.Answer{Filters: question.Filters(), Notes: newest, Silent: question.Silent(newest, limit)}, listErr
 	}
 	// A slash can join the parts of a path or two words, so both readings are searched.
 	words := question.Topic + " " + strings.ReplaceAll(question.Topic, "/", " ")
@@ -55,12 +60,13 @@ func (s *Store) Ask(ctx context.Context, text string, limit int) (memory.Answer,
 			return memory.Answer{}, modelError{fmt.Errorf("reading a question: %w", err)}
 		}
 	}
-	rows, _ := conn.Query(ctx, searchSQL, words, question.NamedIDs(), limit, vector)
+	rows, _ := conn.Query(ctx, searchSQL, words, question.NamedIDs(), limit, vector,
+		zeronull.Timestamptz(question.Since), question.Types, question.Files)
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
 		return memory.Answer{}, fmt.Errorf("searching: %w", err)
 	}
-	return memory.Answer{Notes: notes, Silent: question.Silent(notes, limit)}, nil
+	return memory.Answer{Filters: question.Filters(), Notes: notes, Silent: question.Silent(notes, limit)}, nil
 }
 
 func (s *Store) members(ctx context.Context) ([]memory.Member, error) {
@@ -74,13 +80,19 @@ func (s *Store) members(ctx context.Context) ([]memory.Member, error) {
 	return members, nil
 }
 
-// newest lists the latest notes of each member, about limit in all.
-func (s *Store) newest(ctx context.Context, memberIDs []string, limit int) ([]memory.Note, error) {
-	each := max(len(memberIDs), 1)
+// newest lists the latest notes of each member a question names, or of everyone when it only has filters. They take
+// turns, so that everyone is in the answer.
+func (s *Store) newest(ctx context.Context, question memory.Question, limit int) ([]memory.Note, error) {
+	// An index has all that picks the notes. Reading their text at once would read the whole table for a rare type.
 	rows, _ := s.searches.Query(ctx, `
-		SELECT f.* FROM unnest($1::text[]) m (user_id) CROSS JOIN LATERAL (
-			SELECT `+noteColumns+` FROM feed WHERE user_id = m.user_id ORDER BY created_at DESC, feed.id DESC LIMIT $2) f`,
-		memberIDs, (limit+each-1)/each)
+		SELECT `+noteColumns+` FROM (
+			SELECT id, row_number() OVER (PARTITION BY m.user_id ORDER BY created_at DESC, id DESC) AS turn
+			FROM member m CROSS JOIN LATERAL (
+				SELECT id, created_at FROM filtered($3, $4, $5) f WHERE f.user_id = m.user_id
+				ORDER BY created_at DESC, id DESC LIMIT $2) f
+			WHERE m.user_id = ANY ($1) OR cardinality($1) = 0 AND num_nonnulls($3, $4, $5) > 0) f JOIN feed USING (id)
+		ORDER BY turn, created_at DESC, feed.id DESC LIMIT $2`,
+		question.NamedIDs(), limit, zeronull.Timestamptz(question.Since), question.Types, question.Files)
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
 		return nil, fmt.Errorf("listing the newest notes: %w", err)
@@ -88,11 +100,26 @@ func (s *Store) newest(ctx context.Context, memberIDs []string, limit int) ([]me
 	return notes, nil
 }
 
-// Recent lists the latest notes teammates wrote in a project.
-func (s *Store) Recent(ctx context.Context, readerID, projectKey string, limit int) ([]memory.Note, error) {
+// Recent lists one note for each of the 6 latest sessions every teammate had in a project: the latest decision, or else
+// the latest change, or else the latest discovery. A session with none of them is not a session here. It looks at each
+// teammate's latest 10,000 notes, so a longer session can hide older ones and its own early decision.
+func (s *Store) Recent(ctx context.Context, readerID, projectKey string) ([]memory.Note, error) {
 	rows, _ := s.pool.Query(ctx, `
-		SELECT `+noteColumns+` FROM feed WHERE project_key = $1 AND user_id <> $2 ORDER BY created_at DESC, feed.id DESC LIMIT $3`,
-		projectKey, readerID, limit)
+		SELECT `+noteColumns+` FROM feed WHERE id IN (
+			SELECT best.id FROM member m CROSS JOIN LATERAL (
+				SELECT id FROM (
+					SELECT DISTINCT ON (session) id, max(created_at) OVER (PARTITION BY session) AS latest
+					FROM (
+						SELECT id FROM feed
+						WHERE project_key = $1 AND user_id = m.user_id
+							AND type IN ('decision', 'feature', 'bugfix', 'refactor', 'change', 'discovery')
+						ORDER BY created_at DESC, id DESC LIMIT 10000) newest
+					JOIN feed USING (id) CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
+					ORDER BY session, CASE type WHEN 'decision' THEN 1 WHEN 'discovery' THEN 3 ELSE 2 END, created_at DESC, id DESC) shown
+				ORDER BY latest DESC, id DESC LIMIT 6) best
+			WHERE m.user_id <> $2)
+		ORDER BY created_at DESC, feed.id DESC`,
+		projectKey, readerID)
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
 		return nil, fmt.Errorf("reading the recent notes: %w", err)
@@ -111,6 +138,35 @@ func (s *Store) Note(ctx context.Context, id int64) (memory.Note, error) {
 		return memory.Note{}, fmt.Errorf("reading the note: %w", err)
 	}
 	return note, nil
+}
+
+// whole opens a note with its details. A note that is not there, or that the asker may not know of, is no error here
+// but an empty answer. That answer tells that the question was read as an id: people also write #12 for a pull request.
+func (s *Store) whole(ctx context.Context, id int64) (memory.Answer, error) {
+	note, err := s.Note(ctx, id)
+	if errors.Is(err, memory.ErrNotFound) {
+		return memory.Answer{Filters: "note:" + strconv.FormatInt(id, 10)}, nil
+	}
+	if err != nil {
+		return memory.Answer{}, err
+	}
+	var detail memory.Detail
+	err = s.pool.QueryRow(ctx, `SELECT subtitle, facts, files FROM feed JOIN detail ON note_id = id WHERE id = $1`, id).
+		Scan((*zeronull.Text)(&detail.Subtitle), &detail.Facts, &detail.Files)
+	// A note from before there were details has none.
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return memory.Answer{}, fmt.Errorf("reading the details of a note: %w", err)
+	}
+	rows, _ := s.pool.Query(ctx, `
+		WITH session AS (
+			SELECT f.id, row_number() OVER (ORDER BY f.created_at, f.id) AS place
+			FROM feed opened JOIN feed f USING (user_id, memory_session_id) WHERE opened.id = $1)
+		SELECT `+noteColumns+` FROM session JOIN feed USING (id)
+		WHERE abs(place - (SELECT place FROM session WHERE id = $1)) <= 5 ORDER BY place`, id)
+	if detail.Session, err = pgx.CollectRows(rows, toNote); err != nil {
+		return memory.Answer{}, fmt.Errorf("reading the session of a note: %w", err)
+	}
+	return memory.Answer{Notes: []memory.Note{note}, Detail: &detail}, nil
 }
 
 // Filter narrows a list of notes. An empty field matches every note.

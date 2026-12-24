@@ -527,6 +527,281 @@ func TestMemoriesCanBeFiltered(t *testing.T) {
 	}
 }
 
+func TestNotesAreFoundByTheirFiles(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	random := make([]byte, 8000)
+	_, _ = rand.Read(random)
+	h.push("dana", "1", 0,
+		note("a", "On Linux", `,"files_read":["/srv/x/internal/gateway/postgres/share.go"],"files_modified":[]`),
+		note("b", "On Windows", `,"files_read":null,"files_modified":["C:\\x\\Postgres\\Share.go","src/kiln.go"]`),
+		note("c", "Changed only", `,"files_modified":["odd.go"]`),
+		note("d", "Long", `,"files_read":["`+hex.EncodeToString(random)+`","src/long.go"]`),
+		note("e", "Without files", ""))
+	for question, want := range map[string][]string{
+		"file:share.go":          {"On Windows", "On Linux"},
+		"file:Postgres/share.GO": {"On Windows", "On Linux"},
+		"file:/srv/x/internal/gateway/postgres/share.go": {"On Linux"},
+		"file:are.go":                  {},
+		"file:gres/share.go":           {},
+		"file:kiln.go file:odd.go":     {"Changed only", "On Windows"},
+		"file:src/kiln.go file:odd.go": {"Changed only", "On Windows"},
+		"file:long.go":                 {"Long"},
+	} {
+		equal(t, question, want, h.ask(question))
+	}
+	h.push("dana", "1", 5, note("a", "On Linux", `,"files_read":["src/moved.go"]`))
+	equal(t, "the old file after an edit", []string{"On Windows"}, h.ask("file:share.go"))
+	equal(t, "the new file after an edit", []string{"On Linux"}, h.ask("file:moved.go"))
+	equal(t, "log", "", h.logs.String())
+}
+
+func TestFiltersNarrowEveryKindOfQuestion(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", []string{"webapp"})
+	h.share("omar", nil)
+	// As many as an answer has places, and newer than the decision teammates can read.
+	for i := range int64(5) {
+		h.push("dana", "1", i, strings.Replace(
+			note(fmt.Sprint("p", i), "Dana's private kiln", `,"type":"decision","files_read":["src/glaze.go"]`), "webapp", "home", 1))
+	}
+	h.push("dana", "1", 5,
+		strings.Replace(note("a", "Dana's old kiln decision", `,"type":"decision","files_read":["src/glaze.go"]`), now, `"created_at_epoch":"4099766400000"`, 1),
+		note("b", "Dana's kiln change", `,"type":"change"`))
+	h.push("omar", "1", 0, note("a", "Omar's kiln decision", `,"type":"Decision","facts":["Cobalt"],"files_read":["src/glaze.go"]`))
+	h.fill()
+	for filters, want := range map[string][]string{
+		"type:decision":                      {"Dana's old kiln decision", "Omar's kiln decision"},
+		"type:decision type:change":          {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
+		"type:unknown":                       {},
+		"since:2099-12-31":                   {"Dana's kiln change", "Omar's kiln decision"},
+		"since:1h":                           {"Dana's kiln change", "Dana's old kiln decision", "Omar's kiln decision"},
+		"file:glaze.go":                      {"Dana's old kiln decision", "Omar's kiln decision"},
+		"file:src/glaze.go since:2099-12-31": {"Omar's kiln decision"},
+		"type:decision since:2099-12-31":     {"Omar's kiln decision"},
+		"type:decision Dana":                 {"Dana's old kiln decision"},
+		"type:change since:2099-12-31 Omar":  {},
+		"file:glaze.go type:decision Dana":   {"Dana's old kiln decision"},
+		"file:glaze.go type:change":          {},
+	} {
+		// Without a topic, by words and only by meaning.
+		for _, topic := range []string{"", " kiln", " furnace"} {
+			got := h.ask(filters + topic)
+			slices.Sort(got)
+			equal(t, filters+topic, want, got)
+		}
+	}
+	equal(t, "a question without words", []string{}, h.ask("?!"))
+	equal(t, "a word that only a fact has", []string{"Omar's kiln decision"}, h.ask("cobalt"))
+	for question, want := range map[string]string{
+		"type:change":        `^Filters: type:change\.\n\nDana:\n(?s:.*)\n\nNo close match: Omar\.\n\n`,
+		"type:change kiln":   `^Filters: type:change\.\n\nDana:\n(?s:.*)\n\nNo close match: Omar\.\n\n`,
+		"type:change Omar":   `^Nothing found\. Filters: type:change, by Omar\.$`,
+		"type:change cobalt": `^Nothing found\. Filters: type:change\.$`,
+	} {
+		if text := h.answer(question).Text; !regexp.MustCompile(want).MatchString(text) {
+			t.Errorf("%s answers\n%s\nand not %s", question, text, want)
+		}
+	}
+	h.push("dana", "1", 7, note("c", "1", ""), note("d", "2", ""), note("e", "3", ""), note("f", "4", ""), note("g", "5", ""))
+	if titles := h.ask("since:1h"); len(titles) != 5 || !slices.Contains(titles, "Omar's kiln decision") {
+		t.Errorf("the later notes of Dana leave no room for Omar: %q", titles)
+	}
+}
+
+// A search looks at a limited number of notes, and the ones a filter drops must not use them up.
+func TestAFilterFindsOneNoteAmongMany(t *testing.T) {
+	bodies := make([]string, 0, 1101)
+	bodies = append(bodies, note("a", "A kiln and a glaze", `,"type":"decision"`))
+	for i := range 1100 {
+		bodies = append(bodies, note(strconv.Itoa(i), fmt.Sprint("Kiln ", i), ""))
+	}
+	for name, question := range map[string]string{"by words": "type:decision kiln", "by meaning": "type:decision furnace"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHubWith(t, pottery)
+			h.share("dana", nil)
+			h.push("dana", "1", 0, bodies...)
+			if name == "by meaning" {
+				h.fill()
+			}
+			equal(t, question, []string{"A kiln and a glaze"}, h.ask(question))
+		})
+	}
+}
+
+// In a large memory only the rarest words pick the notes. One that no filtered note holds would pick nothing, and a
+// hidden note does not count as one.
+func TestAFilterPassesOverWordsItsNotesLack(t *testing.T) {
+	// The search reads the notes that hold a word or the ones the filter leaves, whichever are fewer.
+	for name, tt := range map[string]struct{ decisions, notes int }{
+		"few decisions": {1, 1e9}, "many decisions": {600, 110_000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHub(t)
+			h.share("dana", []string{"webapp"})
+			bodies := make([]string, 0, 3+tt.decisions)
+			bodies = append(bodies, note("b", "Kiln two", ""), note("c", "Amber", ""),
+				strings.Replace(note("p", "Private amber", `,"type":"decision"`), "webapp", "home", 1))
+			for i := range tt.decisions {
+				bodies = append(bodies, note(strconv.Itoa(i), "Kiln one", `,"type":"decision"`))
+			}
+			h.push("dana", "1", 0, bodies...)
+			if _, err := h.db.Exec(t.Context(), `ANALYZE observation`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.db.Exec(t.Context(), `UPDATE pg_class SET reltuples = $1 WHERE oid = 'observation'::regclass`, tt.notes); err != nil {
+				t.Fatal(err)
+			}
+			equal(t, "without a filter", []string{"Amber"}, h.ask("amber kiln"))
+			equal(t, "with a filter", []string{"Kiln one"}, slices.Compact(h.ask("type:decision amber kiln")))
+		})
+	}
+}
+
+// Kiln is in nearly every decision and tells little about one, however rare it is in all the notes.
+func TestAWordIsAsRareAsAmongTheFilteredNotes(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	bodies := make([]string, 0, 11)
+	bodies = append(bodies,
+		note("a", "The glaze", `,"type":"decision","narrative":"One amber vase"`),
+		note("b", "The heat", `,"type":"decision","narrative":"`+strings.Repeat("kiln ", 20)+`"`))
+	for i := range 9 {
+		bodies = append(bodies, note(strconv.Itoa(i), "Another", `,"type":"decision","narrative":"One kiln"`))
+	}
+	h.push("dana", "1", 0, bodies...)
+	if _, err := h.db.Exec(t.Context(), `UPDATE pg_class SET reltuples = 1e6 WHERE oid = 'observation'::regclass`); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "best decision", []string{"The glaze"}, h.ask("type:decision amber kiln")[:1])
+}
+
+func TestAQuestionCanOpenANote(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", []string{"webapp"})
+	h.share("omar", nil)
+	session := `,"memory_session_id":"s1"`
+	h.push("omar", "1", 0, note("a", "Of Omar", session))
+	h.push("dana", "1", 0,
+		note("a", "Day of the kiln", session+`,"subtitle":"Before the edit","facts":["Before the edit"]`),
+		note("a", "Day of the kiln", session+`,"type":"decision","subtitle":"A subtitle","narrative":"The whole text.",`+
+			`"facts":["One fact"],"files_read":["src/kiln.go"],"files_modified":["src/glaze.go","src/kiln.go"]`),
+		strings.Replace(note("p", "PRIVATE", session), "webapp", "home", 1),
+		note("x", "Of another session", `,"memory_session_id":"s2"`),
+		note("y", "Of no session", `,"facts":["Alone"]`),
+		note("z", "Of no session either", ""))
+	around := make([]string, 0, 12)
+	for i := range 6 {
+		before := note(fmt.Sprint("before", i), fmt.Sprint("Before ", i), session)
+		around = append(around,
+			strings.Replace(before, now, fmt.Sprintf(`"created_at_epoch":"%d"`, 4102444700000+i), 1),
+			note(fmt.Sprint("after", i), fmt.Sprint("After ", i), session))
+	}
+	h.push("dana", "1", 6, around...)
+	ids := map[string]string{}
+	rows, _ := h.db.Query(t.Context(), `SELECT title, id::text FROM observation`)
+	var title, id string
+	if _, err := pgx.ForEachRow(rows, []any{&title, &id}, func() error { ids[title] = id; return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	want := `Dana:
+#0 2100-01-01 [decision] Day of the kiln · webapp
+  A subtitle
+  The whole text.
+  - One fact
+  file:src/glaze.go
+  file:src/kiln.go
+
+In the same session:
+- #0 2099-12-31 [discovery] Before 1
+- #0 2099-12-31 [discovery] Before 2
+- #0 2099-12-31 [discovery] Before 3
+- #0 2099-12-31 [discovery] Before 4
+- #0 2099-12-31 [discovery] Before 5
+- #0 is this note
+- #0 2100-01-01 [discovery] After 0
+- #0 2100-01-01 [discovery] After 1
+- #0 2100-01-01 [discovery] After 2
+- #0 2100-01-01 [discovery] After 3
+- #0 2100-01-01 [discovery] After 4
+`
+	opened := ids["Day of the kiln"]
+	for _, question := range []string{"note:" + opened, "#" + opened, "what is note:#" + opened + "?"} {
+		got, _, _ := strings.Cut(h.answer(question).Text, "\nA name is whose")
+		equal(t, question, want, regexp.MustCompile(`#\d+`).ReplaceAllString(got, "#0"))
+		equal(t, question, []string{"Day of the kiln"}, h.ask(question))
+	}
+	if got := h.answer("note:" + ids["Of no session"]).Text; !strings.Contains(got, "Alone") || strings.Contains(got, "session:") {
+		t.Errorf("a note of no session has neighbours:\n%s", got)
+	}
+	for _, id := range []string{ids["PRIVATE"], "99999999"} {
+		equal(t, "a note that cannot be read", "Nothing found. Filters: note:"+id+".", h.answer("#"+id).Text)
+	}
+	if _, err := h.db.Exec(t.Context(), `DELETE FROM detail`); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "a note from before there were details", []string{"Day of the kiln"}, h.ask("note:"+opened))
+}
+
+// A type is any text, so one can be longer than an index takes.
+func TestANoteOfAnOddTypeIsSaved(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	random := make([]byte, 8000)
+	_, _ = rand.Read(random)
+	h.push("dana", "1", 0, note("a", "Of an odd type", `,"type":"`+hex.EncodeToString(random)+`"`))
+	equal(t, "titles", []string{"Of an odd type"}, h.titles())
+	equal(t, "log", "", h.logs.String())
+}
+
+func TestTheBriefHasTheBestNoteOfEachSession(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", []string{"webapp", "site"})
+	h.share("omar", nil)
+	var bodies []string
+	write := func(session, noteType, title string) {
+		id := strconv.Itoa(len(bodies))
+		at := `"created_at_epoch":"` + strconv.Itoa(4102444800000+1000*len(bodies)) + `"`
+		bodies = append(bodies, strings.Replace(note(id, title, `,"type":"`+noteType+`","memory_session_id":"`+session+`"`), now, at, 1))
+	}
+	write("other", "decision", "An older decision")
+	write("other", "decision", "Decided")
+	write("other", "feature", "Built after it")
+	write("other", "discovery", "Found after it")
+	write("forgotten", "decision", "Of the seventh session")
+	write("changes", "discovery", "Found")
+	write("changes", "bugfix", "Fixed")
+	write("changes", "refactor", "Tidied")
+	write("changes", "discovery", "Found again")
+	write("finds", "discovery", "First")
+	write("finds", "discovery", "Second")
+	write("finds", "security_note", "Of a type that is not shown")
+	write("alone", "security_note", "Of a type that is not shown")
+	write("feature", "feature", "A feature")
+	write("change", "change", "A change")
+	write("fix", "bugfix", "A fix")
+	write("other", "discovery", "The latest of all")
+	write("changes", "decision", "From before the project was shared")
+	write("site", "decision", "Of another project")
+	bodies[len(bodies)-1] = strings.Replace(bodies[len(bodies)-1], "webapp", "site", 1)
+	h.push("dana", "1", 0, bodies...)
+	if _, err := h.db.Exec(t.Context(), `UPDATE observation SET shared_at = NULL WHERE title LIKE 'From before%'`); err != nil {
+		t.Fatal(err)
+	}
+	h.push("omar", "1", 0, note("a", "Omar's own", `,"type":"decision"`))
+	var brief found
+	if err := json.Unmarshal([]byte(h.must(http.MethodGet, "/api/teambrain/brief?project=WebApp/branch", "omar", nil)), &brief); err != nil {
+		t.Fatal(err)
+	}
+	line := regexp.MustCompile(`(?m)^- (\w+): #\d+ 2100-01-01 \[\w+\] (.*)$`)
+	titles := make([]string, 0, 6)
+	for _, shown := range line.FindAllStringSubmatch(brief.Text, -1) {
+		titles = append(titles, shown[1]+": "+shown[2])
+	}
+	equal(t, "brief", []string{"Dana: A fix", "Dana: A change", "Dana: A feature", "Dana: Second", "Dana: Tidied", "Dana: Decided"}, titles)
+}
+
 func TestNotesOfOneMomentComeLastWrittenFirst(t *testing.T) {
 	h := newHub(t)
 	h.share("dana", nil)
@@ -604,18 +879,27 @@ func (h *hub) fill() {
 	}
 }
 
+type found struct {
+	Results []struct {
+		Title string `json:"title"`
+	} `json:"results"`
+	Text string `json:"text"`
+}
+
+func (h *hub) answer(question string) found {
+	h.Helper()
+	var notes found
+	body := h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": question, "limit": 5})
+	if err := json.Unmarshal([]byte(body), &notes); err != nil {
+		h.Fatal(err)
+	}
+	return notes
+}
+
 // ask returns the titles in the answer to a question.
 func (h *hub) ask(question string) []string {
 	h.Helper()
-	var answer struct {
-		Results []struct {
-			Title string `json:"title"`
-		} `json:"results"`
-	}
-	text := h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": question, "limit": 5})
-	if err := json.Unmarshal([]byte(text), &answer); err != nil {
-		h.Fatal(err)
-	}
+	answer := h.answer(question)
 	titles := make([]string, 0, len(answer.Results))
 	for _, found := range answer.Results {
 		titles = append(titles, found.Title)

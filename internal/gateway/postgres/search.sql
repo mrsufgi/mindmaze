@@ -1,9 +1,14 @@
 -- $1 the question, $2 the engineers to search (empty for all), $3 how many notes to return, $4 the question's vector
--- (null to search by words only).
+-- (null to search by words only), $5 $6 $7 the filters since, types and files (null for all notes).
 -- By words: the question's rarest words pick the notes, then all its words score them with BM25 (k1 1.2, b 0.75).
 -- By meaning: the notes whose vectors point the same way as the question's. The places in both lists are added up.
-WITH total AS MATERIALIZED (
-  SELECT every, CASE WHEN cardinality($2::text[]) = 0 THEN every
+WITH kept AS MATERIALIZED (
+  -- What the filters leave. Without one this is not read, as all notes would take long.
+  SELECT id FROM filtered($5, $6, $7)
+  WHERE num_nonnulls($5::timestamptz, $6::text[], $7::text[]) > 0 AND (cardinality($2::text[]) = 0 OR user_id = ANY ($2))
+), total AS MATERIALIZED (
+  SELECT every, CASE WHEN num_nonnulls($5, $6, $7) > 0 THEN (SELECT greatest(count(*), 1) FROM kept)
+    WHEN cardinality($2) = 0 THEN every
     ELSE (SELECT greatest(count(*), 1) FROM observation WHERE user_id = ANY ($2)) END AS asked
   FROM (SELECT greatest(reltuples, 1)::float8 AS every FROM pg_class WHERE oid = 'observation'::regclass) c
 ), common AS MATERIALIZED (
@@ -12,13 +17,17 @@ WITH total AS MATERIALIZED (
   FROM pg_stats s, unnest(s.most_common_elems::text::text[], s.most_common_elem_freqs) e (word, share)
   WHERE s.tablename = 'observation' AND s.attname = 'search' AND e.word IS NOT NULL
 ), word AS MATERIALIZED (
-  -- An unlisted word counts as in 0.5% of the notes. One that no asked engineer used would pick nothing, so
-  -- it is left out. Checking a common word takes up to 0.1 s and matters only for named engineers.
+  -- An unlisted word counts as in 0.5% of the notes. One that no asked engineer used, or no note the filters leave,
+  -- would pick nothing, so it is left out. Checking a common word takes up to 0.1 s and matters only for those.
   SELECT w.lexeme, coalesce(c.share, 0.005) AS share
-  FROM unnest(to_tsvector('english', $1)) w LEFT JOIN common c ON c.word = w.lexeme
-  WHERE (c.share > 0.05 AND cardinality($2) = 0) OR EXISTS (
-    SELECT FROM feed f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
-      AND (cardinality($2) = 0 OR f.user_id = ANY ($2)))
+  FROM total t CROSS JOIN unnest(to_tsvector('english', $1)) w LEFT JOIN common c ON c.word = w.lexeme
+  WHERE (c.share > 0.05 AND cardinality($2) = 0 AND num_nonnulls($5, $6, $7) = 0) OR CASE
+    -- Reads the notes the filters leave or the notes that hold the word, whichever are fewer.
+    WHEN num_nonnulls($5, $6, $7) > 0 AND t.asked < coalesce(c.share, 0.005) * t.every THEN EXISTS (
+      SELECT FROM kept WHERE (SELECT search @@ quote_literal(w.lexeme)::tsquery FROM observation o WHERE o.id = kept.id))
+    ELSE EXISTS (
+      SELECT FROM filtered($5, $6, $7) f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
+        AND (cardinality($2) = 0 OR f.user_id = ANY ($2))) END
 ), rare AS MATERIALIZED (
   -- As many words as together hold about 100,000 notes, to read about as much however large the table gets.
   -- The rarest word always counts, even one that holds more.
@@ -28,7 +37,7 @@ WITH total AS MATERIALIZED (
   WHERE nth = 1 OR w.total * t.every <= 100000
 ), matched AS MATERIALIZED (
   SELECT f.id, f.user_id, r.lexeme
-  FROM rare r JOIN feed f ON f.search @@ quote_literal(r.lexeme)::tsquery
+  FROM rare r JOIN filtered($5, $6, $7) f ON f.search @@ quote_literal(r.lexeme)::tsquery
   WHERE cardinality($2) = 0 OR f.user_id = ANY ($2)
 ), weight AS MATERIALIZED (
   SELECT w.lexeme, ln(1 + t.asked / coalesce(m.notes, w.share * t.asked)) AS weight
@@ -59,6 +68,7 @@ WITH total AS MATERIALIZED (
   SELECT note_id
   FROM member m CROSS JOIN LATERAL (
     SELECT note_id FROM embedding WHERE user_id = m.user_id AND vector IS NOT NULL
+      AND (num_nonnulls($5, $6, $7) = 0 OR note_id IN (SELECT id FROM kept))
     ORDER BY bits <~> binary_quantize($4::real[]::halfvec(384))::bit(384), note_id DESC LIMIT 1000) n
   WHERE $4::real[] IS NOT NULL AND (cardinality($2) = 0 OR user_id = ANY ($2))
 ), by_meaning AS (

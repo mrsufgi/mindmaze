@@ -44,8 +44,8 @@ func Open(ctx context.Context, url string, model Model) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The client waits 10 seconds for an answer. Compiling a search (jit) takes longer than running it.
-	searches, err := connect(ctx, url, 2, map[string]string{"statement_timeout": "10s", "work_mem": "32MB", "jit": "off"})
+	// The client waits 10 seconds for an answer.
+	searches, err := connect(ctx, url, 2, map[string]string{"statement_timeout": "10s", "work_mem": "32MB"})
 	if err != nil {
 		pool.Close()
 		return nil, err
@@ -66,6 +66,8 @@ func connect(ctx context.Context, url string, size int32, settings map[string]st
 	cfg.MaxConns = size
 	// pgx prepares every statement. A plan made for any argument would read far more than one made for these.
 	cfg.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+	// Compiling a query takes longer than running it. Postgres would, as it takes the few members for many.
+	cfg.ConnConfig.RuntimeParams["jit"] = "off"
 	maps.Copy(cfg.ConnConfig.RuntimeParams, settings)
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

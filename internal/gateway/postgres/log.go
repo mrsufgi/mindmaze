@@ -110,19 +110,23 @@ func applyChange(ctx context.Context, tx pgx.Tx, memberID string, change *memory
 	return err
 }
 
-// A note is visible from the start when its project was already shared as it was written.
+// A note is visible from the start when its project was already shared as it was written. Its type is in an index, which
+// takes no long text, and is asked for in lower case.
 func saveNote(ctx context.Context, tx pgx.Tx, memberID string, note *memory.Draft) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO observation (user_id, doc_id, memory_session_id, project, project_key, merged_into_project,
+		WITH saved AS (INSERT INTO observation (user_id, doc_id, memory_session_id, project, project_key, merged_into_project,
 			type, title, narrative, created_at, search, shared_at)
-		VALUES ($1, $2, NULLIF($3, ''), $4, $5, NULLIF($6, ''), $7, $8, NULLIF($9, ''), $10, to_tsvector('english', $11),
+		VALUES ($1, $2, NULLIF($3, ''), $4, $5, NULLIF($6, ''), left(lower($7), 100), $8, NULLIF($9, ''), $10, to_tsvector('english', $11),
 			(SELECT now() FROM share WHERE user_id = $1 AND project_key IN ($5, '*') AND since <= $10 LIMIT 1))
 		ON CONFLICT (user_id, doc_id) DO UPDATE SET
 			project = EXCLUDED.project, project_key = EXCLUDED.project_key,
 			merged_into_project = EXCLUDED.merged_into_project, type = EXCLUDED.type, title = EXCLUDED.title,
-			narrative = EXCLUDED.narrative, search = EXCLUDED.search`,
+			narrative = EXCLUDED.narrative, search = EXCLUDED.search
+		RETURNING id)
+		INSERT INTO detail (note_id, subtitle, facts, files) SELECT id, NULLIF($12, ''), $13, $14 FROM saved
+		ON CONFLICT (note_id) DO UPDATE SET subtitle = EXCLUDED.subtitle, facts = EXCLUDED.facts, files = EXCLUDED.files`,
 		memberID, note.DocID, note.SessionID, note.Project, memory.ProjectKey(note.Project), note.MergedInto,
-		note.Type, note.Title, note.Narrative, note.WrittenAt, note.Words)
+		note.Type, note.Title, note.Narrative, note.WrittenAt, note.Words, note.Subtitle, note.Facts, note.Files)
 	return err
 }
 

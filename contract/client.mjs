@@ -79,7 +79,25 @@ function openDevice(name, ready) {
 		teambrainUrl: ready.teambrainUrl,
 		teamId: ready.team.id,
 	};
-	const note = (project, title, narrative) => {
+	const observe = (memory, project, title, narrative, more) =>
+		store.storeObservation(
+			memory,
+			project,
+			{
+				concepts: [],
+				facts: ['a fact'],
+				files_modified: [],
+				files_read: [],
+				narrative,
+				subtitle: null,
+				title,
+				type: 'discovery',
+				...more,
+			},
+			1,
+			0,
+		).id;
+	const note = (project, title, narrative, more) => {
 		const content = `content-${crypto.randomUUID()}`,
 			memory = `memory-${crypto.randomUUID()}`;
 		const id = store.createSDKSession(
@@ -99,23 +117,7 @@ function openDevice(name, ready) {
 			notes: null,
 			request: `SUMMARY_SECRET ${title}`,
 		});
-		const saved = store.storeObservation(
-			memory,
-			project,
-			{
-				concepts: [],
-				facts: ['a fact'],
-				files_modified: [],
-				files_read: [],
-				narrative,
-				subtitle: null,
-				title,
-				type: 'discovery',
-			},
-			1,
-			0,
-		);
-		return saved.id;
+		return observe(memory, project, title, narrative, more);
 	};
 	const push = async () => {
 		const end = Date.now() + 40_000;
@@ -138,6 +140,7 @@ function openDevice(name, ready) {
 		},
 		connection,
 		note,
+		observe,
 		push,
 		queueDelete,
 		store,
@@ -325,6 +328,7 @@ for (const marker of ['PROMPT_SECRET', 'SUMMARY_SECRET']) {
 	const kept = [
 		await teamDb(holding('observation', marker)),
 		await teamDb(holding('work_entry', marker)),
+		await teamDb(holding('detail', marker)),
 	];
 	check(
 		uploaded !== '0' && kept.every((n) => n === '0'),
@@ -580,6 +584,83 @@ check(
 	many.length,
 );
 await teamDb("DELETE FROM member WHERE user_id = 'quiet'");
+
+const shelf = ada.note('webapp', 'Shelves are oak', 'Pine bent.\nOak did not.', {
+	facts: ['Oak holds forty bowls'],
+	files_modified: ['/srv/ada/webapp/src/shelf/plan.ts'],
+	files_read: ['/srv/ada/webapp/src/kiln/plan.ts'],
+	subtitle: 'After a week of tests',
+	type: 'decision',
+});
+const shelfSession = ada.store.db
+	.prepare('SELECT memory_session_id AS m FROM observations WHERE id = ?')
+	.get(shelf).m;
+ada.observe(shelfSession, 'webapp', 'Oak smells of rain', '<li>'.repeat(3000));
+await ada.push();
+await teamDb(
+	"UPDATE observation SET created_at = now() - interval '3 days' WHERE title = 'Kiln minimums'",
+);
+const titlesIn = (text) =>
+	[...text.matchAll(/^\\?#\d+ \S+ \[\w+\] (.*) · /gm)].map((m) => m[1]);
+const only = async (query, ...titles) => {
+	const text = await top(query, 50);
+	check(
+		titlesIn(text).join() === titles.join() && text.startsWith('Filters: '),
+		`${query} finds only what it asks for`,
+		text,
+	);
+};
+await only('file:shelf/plan.ts', 'Shelves are oak');
+await only('file:PLAN.ts oak', 'Shelves are oak');
+await only('type:decision', 'Shelves are oak');
+await only('type:decision file:kiln/plan.ts since:1h Ada', 'Shelves are oak');
+check(
+	!titlesIn(await top('since:2d kiln', 50)).includes('Kiln minimums') &&
+		titlesIn(await top('since:4d kiln', 50)).includes('Kiln minimums'),
+	'since: drops older notes',
+);
+check(
+	(await searchText('type:decision Grace')) === 'Nothing found. Filters: type:decision, by Grace.',
+	'an empty answer tells how a filter was read',
+);
+check(
+	!(await searchText('since:yesterdayish kiln')).includes('Filters: '),
+	'what only looks like a filter is an ordinary word',
+);
+const shelfId = (await searchText('type:decision')).match(/#(\d+) /)[1];
+const open = await searchText(`note:${shelfId}`);
+check(
+	[
+		'After a week of tests',
+		'Oak did not.',
+		'- Oak holds forty bowls',
+		'file:/srv/ada/webapp/src/shelf/plan.ts',
+	].every((kept) => open.includes(kept)),
+	'note: opens a note with everything kept of it',
+	open,
+);
+const next = open.match(/^- #(\d+) .* Oak smells of rain$/m)?.[1];
+check(next !== undefined, 'and names what was written around it in the same session', open);
+const tags = await searchText(`#${next}`);
+check(
+	tags.length > 7900 && tags.length <= 8000 && tags.endsWith("or a person's name."),
+	'a note longer than the client accepts is cut before its footer',
+	{ end: tags.slice(-200), units: tags.length },
+);
+console.log(`----- what an agent sees\n${open}\n-----`);
+const briefing = must(await tb.fetchTeamBrief(grace.connection, 'webapp', T, teamId, true)).text;
+check(
+	briefing.startsWith('team_search ') &&
+		briefing.split('\n').length === 7 &&
+		briefing.length <= 2500,
+	'a session brief teaches the search and shows six sessions of a person',
+	briefing,
+);
+check(
+	briefing.includes('[decision] Shelves are oak') && !briefing.includes('Oak smells of rain'),
+	"a session's decision stands for it in the brief, not its latest note",
+	briefing,
+);
 
 // One page the sync service could send: a note that can never be stored must not hold up the ones after it.
 await run('invite', 'probe', 'Probe');

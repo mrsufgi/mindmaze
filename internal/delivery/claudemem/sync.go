@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,17 +38,19 @@ type operation struct {
 
 // payload holds what is kept of a note or of a write to a work list.
 type payload struct {
-	CreatedAt  int64          `json:"created_at_epoch,string"`
-	SessionID  string         `json:"memory_session_id"`
-	Project    string         `json:"project"`
-	MergedInto string         `json:"merged_into_project"`
-	Type       string         `json:"type"`
-	Title      string         `json:"title"`
-	Subtitle   string         `json:"subtitle"`
-	Narrative  string         `json:"narrative"`
-	Facts      []string       `json:"facts"`
-	ListName   string         `json:"list_name"`
-	Fields     map[string]any `json:"fields"`
+	CreatedAt     int64          `json:"created_at_epoch,string"`
+	SessionID     string         `json:"memory_session_id"`
+	Project       string         `json:"project"`
+	MergedInto    string         `json:"merged_into_project"`
+	Type          string         `json:"type"`
+	Title         string         `json:"title"`
+	Subtitle      string         `json:"subtitle"`
+	Narrative     string         `json:"narrative"`
+	Facts         []string       `json:"facts"`
+	FilesRead     []string       `json:"files_read"`
+	FilesModified []string       `json:"files_modified"`
+	ListName      string         `json:"list_name"`
+	Fields        map[string]any `json:"fields"`
 }
 
 type mutation struct {
@@ -159,6 +162,11 @@ func toNote(op operation) (memory.Change, error) {
 	}
 	sent := op.Payload
 	title := cmp.Or(sent.Title, sent.Subtitle, "(untitled)")
+	files := slices.Concat(sent.FilesRead, sent.FilesModified)
+	for i, file := range files {
+		files[i] = strings.ReplaceAll(file, `\`, "/")
+	}
+	slices.Sort(files)
 	return memory.Change{SaveNote: &memory.Draft{
 		DocID:      op.ID,
 		SessionID:  sent.SessionID,
@@ -166,7 +174,10 @@ func toNote(op operation) (memory.Change, error) {
 		MergedInto: sent.MergedInto,
 		Type:       cmp.Or(sent.Type, "discovery"),
 		Title:      title,
+		Subtitle:   sent.Subtitle,
 		Narrative:  sent.Narrative,
+		Facts:      sent.Facts,
+		Files:      slices.Compact(files),
 		Words:      memory.SearchWords(append([]string{title, sent.Subtitle, sent.Narrative}, sent.Facts...)...),
 		WrittenAt:  time.UnixMilli(sent.CreatedAt),
 	}}, nil

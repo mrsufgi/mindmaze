@@ -19,7 +19,6 @@ const (
 	answerUnits = 8000
 	briefUnits  = 2500
 
-	briefNotes   = 20
 	notesPerPage = 50
 	// seatLimit is there because the client shows one. Seats are free.
 	seatLimit = 1000
@@ -67,7 +66,7 @@ func (s *Server) status(r *http.Request) (any, error) {
 
 func (s *Server) brief(ctx context.Context, in input) (any, error) {
 	key := memory.ProjectKey(in.params.Get("project"))
-	notes, err := s.store.Recent(ctx, in.member.ID, key, briefNotes)
+	notes, err := s.store.Recent(ctx, in.member.ID, key)
 	if err != nil {
 		return nil, err
 	}
