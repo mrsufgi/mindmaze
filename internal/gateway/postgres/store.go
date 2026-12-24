@@ -24,26 +24,33 @@ var (
 	searchSQL string
 )
 
+// Model turns text into 384 numbers. The numbers of texts that mean the same point the same way.
+type Model interface {
+	Question(text string) ([]float32, error)
+	Note(text string) ([]float32, error)
+}
+
 // Store reads and writes the database.
 type Store struct {
 	pool *pgxpool.Pool
 	// Many searches at once wait here, not on the connections of sign-in and sync.
 	searches *pgxpool.Pool
+	model    Model
 }
 
-// Open connects to the database.
-func Open(ctx context.Context, url string) (*Store, error) {
+// Open connects to the database. Without a model, notes are searched by their words only.
+func Open(ctx context.Context, url string, model Model) (*Store, error) {
 	pool, err := connect(ctx, url, 5, nil)
 	if err != nil {
 		return nil, err
 	}
-	// The client waits 10 seconds for an answer.
-	searches, err := connect(ctx, url, 2, map[string]string{"statement_timeout": "10s", "work_mem": "32MB"})
+	// The client waits 10 seconds for an answer. Compiling a search (jit) takes longer than running it.
+	searches, err := connect(ctx, url, 2, map[string]string{"statement_timeout": "10s", "work_mem": "32MB", "jit": "off"})
 	if err != nil {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{pool: pool, searches: searches}, nil
+	return &Store{pool: pool, searches: searches, model: model}, nil
 }
 
 func connect(ctx context.Context, url string, size int32, settings map[string]string) (*pgxpool.Pool, error) {
@@ -69,17 +76,20 @@ func connect(ctx context.Context, url string, size int32, settings map[string]st
 
 // Migrate brings the schema up to date and returns the team, which it creates under the given name the first time.
 func (s *Store) Migrate(ctx context.Context, teamName string) (memory.Team, error) {
-	if _, err := s.pool.Exec(ctx, schemaSQL); err != nil {
-		return memory.Team{}, fmt.Errorf("applying the schema: %w", err)
-	}
 	var team memory.Team
-	err := s.pool.QueryRow(ctx, `SELECT id::text, name FROM team LIMIT 1`).Scan(&team.ID, &team.Name)
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = s.pool.QueryRow(ctx, `INSERT INTO team (name) VALUES ($1) RETURNING id::text, name`, teamName).
-			Scan(&team.ID, &team.Name)
-	}
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, schemaSQL); err != nil {
+			return fmt.Errorf("applying the schema: %w", err)
+		}
+		err := tx.QueryRow(ctx, `SELECT id::text, name FROM team LIMIT 1`).Scan(&team.ID, &team.Name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = tx.QueryRow(ctx, `INSERT INTO team (name) VALUES ($1) RETURNING id::text, name`, teamName).
+				Scan(&team.ID, &team.Name)
+		}
+		return err
+	})
 	if err != nil {
-		return memory.Team{}, fmt.Errorf("reading the team: %w", err)
+		return memory.Team{}, fmt.Errorf("preparing the database: %w", err)
 	}
 	return team, nil
 }
@@ -94,6 +104,9 @@ func ErrorCode(err error) string {
 	}
 	if errors.Is(err, context.Canceled) {
 		return "canceled"
+	}
+	if failure, ok := errors.AsType[modelError](err); ok {
+		return failure.Error()
 	}
 	for {
 		cause := errors.Unwrap(err)

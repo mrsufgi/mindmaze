@@ -38,7 +38,20 @@ func (s *Store) Shares(ctx context.Context, memberID string) ([]string, error) {
 func (s *Store) SetShares(ctx context.Context, memberID string, keys []string) error {
 	ctx, cancel := outlasting(ctx)
 	defer cancel()
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return setShares(ctx, tx, memberID, keys) })
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		// The member's access can end while this waits.
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT active FROM member WHERE user_id = $1`, memberID).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			return memory.ErrNotFound
+		}
+		return setShares(ctx, tx, memberID, keys)
+	})
 	if err != nil {
 		return fmt.Errorf("sharing: %w", err)
 	}
@@ -46,11 +59,8 @@ func (s *Store) SetShares(ctx context.Context, memberID string, keys []string) e
 }
 
 // setShares hides notes outside the new scope at once. Notes written before their project was first shared stay
-// private, so a project keeps its `since` when the scope changes around it.
+// private, so a project keeps its `since` when the scope changes around it. The caller holds the member's lock.
 func setShares(ctx context.Context, tx pgx.Tx, memberID string, keys []string) error {
-	if err := lockMember(ctx, tx, memberID); err != nil {
-		return err
-	}
 	hide := func() error {
 		if _, err := tx.Exec(ctx, hideNotes, memberID); err != nil {
 			return err
@@ -89,51 +99,62 @@ type Backfill struct {
 
 // ShareOlder shares a member's notes of the last days that are in shared projects, newest first.
 func (s *Store) ShareOlder(ctx context.Context, memberID string, days int) (Backfill, error) {
-	keys, err := s.Shares(ctx, memberID)
-	if err != nil {
-		return Backfill{}, err
-	}
-	if len(keys) == 0 {
-		return Backfill{}, memory.ErrNotSharing
-	}
 	run := Backfill{Until: time.Now()}
 	run.Since = run.Until.Add(-time.Duration(days) * 24 * time.Hour)
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE observation SET shared_at = now() WHERE id IN (
-			SELECT n.id FROM observation n
-			WHERE n.user_id = $1 AND n.shared_at IS NULL AND n.created_at BETWEEN $2 AND $3 AND `+projectShared+`
-			ORDER BY n.created_at DESC LIMIT $4)`, memberID, run.Since, run.Until, backfillAtMost)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		var sharing bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM share WHERE user_id = $1), nextval('backfill_run_id')`, memberID).
+			Scan(&sharing, &run.RunID); err != nil {
+			return err
+		}
+		if !sharing {
+			return memory.ErrNotSharing
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE observation SET shared_at = now() WHERE id IN (
+				SELECT n.id FROM observation n
+				WHERE n.user_id = $1 AND n.shared_at IS NULL AND n.created_at BETWEEN $2 AND $3 AND `+projectShared+`
+				ORDER BY n.created_at DESC LIMIT $4)`, memberID, run.Since, run.Until, backfillAtMost)
+		run.Copied = tag.RowsAffected()
+		run.Truncated = run.Copied == backfillAtMost
+		return err
+	})
 	if err != nil {
 		return Backfill{}, fmt.Errorf("sharing older notes: %w", err)
-	}
-	run.Copied = tag.RowsAffected()
-	run.Truncated = run.Copied == backfillAtMost
-	if err = s.pool.QueryRow(ctx, `SELECT nextval('backfill_run_id')`).Scan(&run.RunID); err != nil {
-		return Backfill{}, fmt.Errorf("numbering the run: %w", err)
 	}
 	return run, nil
 }
 
 // OpenOlder shares every older note of the projects a member shares. Notes still uploading follow by themselves.
-func (s *Store) OpenOlder(ctx context.Context, memberID string) (notes, entries int64, err error) {
-	tag, err := s.pool.Exec(ctx, `UPDATE share SET since = '-infinity' WHERE user_id = $1`, memberID)
+func (s *Store) OpenOlder(ctx context.Context, memberID string) (notes, entries int64, _ error) {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE share SET since = '-infinity' WHERE user_id = $1`, memberID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return memory.ErrNotSharing
+		}
+		if tag, err = tx.Exec(ctx, openNotes, memberID); err != nil {
+			return err
+		}
+		notes = tag.RowsAffected()
+		tag, err = tx.Exec(ctx, openEntries, memberID)
+		entries = tag.RowsAffected()
+		return err
+	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("opening %s: %w", memberID, err)
-	}
-	if tag.RowsAffected() == 0 {
-		return 0, 0, fmt.Errorf("opening %s: %w", memberID, memory.ErrNotSharing)
-	}
-	noteTag, err := s.pool.Exec(ctx, openNotes, memberID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("opening the notes: %w", err)
-	}
-	entryTag, err := s.pool.Exec(ctx, openEntries, memberID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("opening the work lists: %w", err)
 	}
 	// Search takes half a minute on the old statistics after a large change.
 	if _, err = s.pool.Exec(ctx, `VACUUM ANALYZE observation, work_entry`); err != nil {
 		return 0, 0, fmt.Errorf("updating the statistics: %w", err)
 	}
-	return noteTag.RowsAffected(), entryTag.RowsAffected(), nil
+	return notes, entries, nil
 }

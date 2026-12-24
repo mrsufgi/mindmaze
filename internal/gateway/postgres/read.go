@@ -43,7 +43,19 @@ func (s *Store) Ask(ctx context.Context, text string, limit int) (memory.Answer,
 	}
 	// A slash can join the parts of a path or two words, so both readings are searched.
 	words := question.Topic + " " + strings.ReplaceAll(question.Topic, "/", " ")
-	rows, _ := s.searches.Query(ctx, searchSQL, words, question.NamedIDs(), limit)
+	// The question waits for its turn before the model reads it, as a long one takes much memory.
+	conn, err := s.searches.Acquire(ctx)
+	if err != nil {
+		return memory.Answer{}, fmt.Errorf("searching: %w", err)
+	}
+	defer conn.Release()
+	var vector []float32
+	if s.model != nil {
+		if vector, err = s.model.Question(question.Topic); err != nil {
+			return memory.Answer{}, modelError{fmt.Errorf("reading a question: %w", err)}
+		}
+	}
+	rows, _ := conn.Query(ctx, searchSQL, words, question.NamedIDs(), limit, vector)
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
 		return memory.Answer{}, fmt.Errorf("searching: %w", err)

@@ -24,6 +24,7 @@ for name in sync-api mindmaze; do
   runuser --user postgres -- createuser "$name"
   runuser --user postgres -- createdb --owner="$name" "$name"
 done
+runuser --user postgres -- psql --quiet --dbname=mindmaze --command='CREATE EXTENSION vector'
 
 export DATABASE_URL=postgres://mindmaze@127.0.0.1:5432/mindmaze PUBLIC_URL=$CMEM_PRO_ORIGIN
 HOST=127.0.0.1 PORT=8787 "$MINDMAZE" serve &

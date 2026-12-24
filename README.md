@@ -9,9 +9,12 @@ says how it works and what comes next.
 
 ## Run it
 
-You need Postgres 18 and claude-mem's own sync service (`services/sync-api` in its repository), which receives each
-person's notes and passes them on. Put both servers behind one HTTPS address: `/v1` goes to the sync service, `/api`
+You need Postgres 18 with [pgvector](https://github.com/pgvector/pgvector), where a superuser has run `CREATE EXTENSION
+vector` in mindmaze's database, and claude-mem's own sync service (`services/sync-api` in its repository), which receives
+each person's notes and passes them on. Put both servers behind one HTTPS address: `/v1` goes to the sync service, `/api`
 and `/healthz` go to mindmaze. Never expose `/internal`.
+
+The image is for x86-64. On another processor, empty `MODEL_DIR` to search by words only.
 
 | Setting                          | Meaning                                                              |
 | -------------------------------- | -------------------------------------------------------------------- |
@@ -19,6 +22,7 @@ and `/healthz` go to mindmaze. Never expose `/internal`.
 | `PUBLIC_URL`                     | The address clients use                                              |
 | `CMEM_INTERNAL_PROJECTOR_SECRET` | The same long random text as in the sync service                     |
 | `TEAM_NAME`                      | The team's name, read when the database is new. Default `Team`       |
+| `MODEL_DIR`                      | The embedding model's files. Set in the image. Unset: words only     |
 | `HOST`, `PORT`, `LOG_LEVEL`      | Default `127.0.0.1`, `8787`, `info`                                  |
 
 In the sync service set `TOKEN_VERIFY_URL` to mindmaze's `/internal/verify` and `INTERNAL_PROJECTOR_URL` to its
@@ -36,9 +40,12 @@ share. Nothing is shared before that.
 
 ## Test it
 
+Go needs a C compiler, for the library that runs the model.
+
 ```sh
-go test -short ./...                                            # without a database
-TEST_DATABASE_URL=postgres://postgres@localhost/postgres go test ./...
+go test -short ./...                                            # without a database and a model
+docker build --target model --output model .                     # downloads the model
+MODEL_DIR=$PWD/model TEST_DATABASE_URL=postgres://postgres@localhost/postgres go test ./...
 docker build --target contract -t mindmaze-contract . && docker run --rm --network none mindmaze-contract
 ```
 

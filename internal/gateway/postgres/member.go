@@ -44,13 +44,14 @@ func (s *Store) Seats(ctx context.Context) (int, error) {
 // Invite stores an invite that works once. It replaces the member's earlier unused one.
 func (s *Store) Invite(ctx context.Context, member memory.Member, token string) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// The invites come first, as they do in Join: the other way round the two can wait for each other.
+		if err := dropInvites(ctx, tx, member.ID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO member (user_id, display_name, role, active) VALUES ($1, $2, $3, false)
 			ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, role = EXCLUDED.role`,
 			member.ID, member.Name, member.Role); err != nil {
-			return err
-		}
-		if err := dropInvites(ctx, tx, member.ID); err != nil {
 			return err
 		}
 		_, err := tx.Exec(ctx, `
@@ -135,8 +136,12 @@ func (s *Store) Leave(ctx context.Context, memberID string) error {
 // Revoke takes a member's access away and hides their notes.
 func (s *Store) Revoke(ctx context.Context, memberID string) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// The lock comes first, as it does in Apply: the other way round the two can wait for each other.
+		// The lock comes first, as it does in Apply, and then the invites, as in Join: the other way round two of them
+		// can wait for each other.
 		if err := lockMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		if err := dropInvites(ctx, tx, memberID); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE member SET active = false, token_sha256 = NULL WHERE user_id = $1`, memberID)
@@ -145,10 +150,6 @@ func (s *Store) Revoke(ctx context.Context, memberID string) error {
 		}
 		if tag.RowsAffected() == 0 {
 			return memory.ErrNotFound
-		}
-		err = dropInvites(ctx, tx, memberID)
-		if err != nil {
-			return err
 		}
 		return setShares(ctx, tx, memberID, []string{})
 	})

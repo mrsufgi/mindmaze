@@ -13,13 +13,14 @@ func TestLoadReadsTheEnvironment(t *testing.T) {
 	t.Setenv("PUBLIC_URL", "https://memory.example/")
 	t.Setenv("CMEM_INTERNAL_PROJECTOR_SECRET", "s")
 	t.Setenv("PORT", "9000")
+	t.Setenv("MODEL_DIR", "/model")
 	got, err := config.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := &config.Config{
 		DatabaseURL: "postgres:///mindmaze", PublicURL: "https://memory.example", ProjectorSecret: "s",
-		TeamName: "Team", Host: "127.0.0.1", Port: "9000", LogLevel: "info",
+		TeamName: "Team", ModelDir: "/model", Host: "127.0.0.1", Port: "9000", LogLevel: "info",
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("config (-want +got):\n%s", diff)

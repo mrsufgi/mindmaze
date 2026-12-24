@@ -14,7 +14,7 @@ func TestABadAddressIsRefusedWithoutItsPassword(t *testing.T) {
 		"postgres://mm:SECRET1@db:port/mm",
 		"host=db user=mm password = SECRET1 port=x",
 	} {
-		_, err := postgres.Open(t.Context(), url)
+		_, err := postgres.Open(t.Context(), url, nil)
 		if err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Errorf("error = %v", err)
 		}
@@ -22,7 +22,7 @@ func TestABadAddressIsRefusedWithoutItsPassword(t *testing.T) {
 }
 
 func TestAnUnreachableDatabaseHasAName(t *testing.T) {
-	store, err := postgres.Open(t.Context(), "postgres://mm@127.0.0.1:1/mm")
+	store, err := postgres.Open(t.Context(), "postgres://mm@127.0.0.1:1/mm", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,5 +1,7 @@
--- $1 the question, $2 the engineers to search (empty for all), $3 how many notes to return.
--- The question's rarest words pick the notes, then all its words score them with BM25 (k1 1.2, b 0.75).
+-- $1 the question, $2 the engineers to search (empty for all), $3 how many notes to return, $4 the question's vector
+-- (null to search by words only).
+-- By words: the question's rarest words pick the notes, then all its words score them with BM25 (k1 1.2, b 0.75).
+-- By meaning: the notes whose vectors point the same way as the question's. The places in both lists are added up.
 WITH total AS MATERIALIZED (
   SELECT every, CASE WHEN cardinality($2::text[]) = 0 THEN every
     ELSE (SELECT greatest(count(*), 1) FROM observation WHERE user_id = ANY ($2)) END AS asked
@@ -39,8 +41,7 @@ WITH total AS MATERIALIZED (
     FROM matched JOIN weight USING (lexeme) GROUP BY id, user_id) c
   WHERE nth <= 1000
 ), scored AS (
-  SELECT f.*, s.score, max(s.score) OVER () AS best,
-    row_number() OVER (PARTITION BY f.user_id ORDER BY s.score DESC, f.id DESC) AS nth
+  SELECT f.id, f.user_id, s.score
   FROM candidate JOIN feed f USING (id)
   CROSS JOIN LATERAL (SELECT tsvector_to_array(to_tsvector('english', f.title)) AS words OFFSET 0) title
   CROSS JOIN LATERAL (
@@ -49,9 +50,34 @@ WITH total AS MATERIALIZED (
     FROM (
       SELECT w.weight, cardinality(n.positions) + CASE WHEN n.lexeme = ANY (title.words) THEN 2 ELSE 0 END AS uses
       FROM unnest(f.search) n JOIN weight w USING (lexeme)) u) s
+), by_words AS (
+  SELECT id, user_id, row_number() OVER (ORDER BY score DESC, id DESC) AS place, score >= max(score) OVER () / 2 AS good
+  FROM scored
+), nearest AS MATERIALIZED (
+  -- One bit a number is enough to pick each engineer's nearest 1,000 and quick to compare. The whole vectors then put
+  -- them in order.
+  SELECT note_id
+  FROM member m CROSS JOIN LATERAL (
+    SELECT note_id FROM embedding WHERE user_id = m.user_id AND vector IS NOT NULL
+    ORDER BY bits <~> binary_quantize($4::real[]::halfvec(384))::bit(384), note_id DESC LIMIT 1000) n
+  WHERE $4::real[] IS NOT NULL AND (cardinality($2) = 0 OR user_id = ANY ($2))
+), by_meaning AS (
+  SELECT id, user_id, row_number() OVER (ORDER BY nearness DESC, id DESC) AS place
+  FROM (
+    SELECT note_id AS id, user_id, -(vector <#> $4::real[]::halfvec(384)) AS nearness
+    FROM nearest JOIN embedding USING (note_id)) n
+  -- The nearest note to a question nobody wrote about reaches 0.68.
+  WHERE nearness > 0.68
+), merged AS (
+  SELECT id, user_id, coalesce(1 / (60.0 + w.place), 0) + coalesce(1 / (60.0 + m.place), 0) AS score,
+    m.id IS NOT NULL OR w.good AS good
+  FROM by_words w FULL JOIN by_meaning m USING (id, user_id)
+), picked AS (
+  -- An engineer with a note that is near in meaning, or scores at least half of the top one, is in the answer.
+  SELECT id, row_number() OVER (ORDER BY nth = 1 AND good DESC, score DESC, id DESC) AS place
+  FROM (SELECT *, row_number() OVER (PARTITION BY user_id ORDER BY good DESC, score DESC, id DESC) AS nth FROM merged) m
+  ORDER BY place LIMIT $3
 )
--- An engineer whose best note scores at least half of the top one is in the answer.
-SELECT id::text, user_id, display_name, project, type, title, narrative, created_at
-FROM scored
-ORDER BY nth = 1 AND score >= best / 2 DESC, score DESC
-LIMIT $3
+SELECT f.id::text, user_id, display_name, project, type, title, narrative, created_at
+FROM picked JOIN feed f USING (id)
+ORDER BY place

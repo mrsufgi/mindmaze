@@ -1,3 +1,6 @@
+-- Two servers that start together would wait for each other's tables.
+SELECT pg_advisory_xact_lock(hashtext('schema'));
+
 CREATE TABLE IF NOT EXISTS team (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name text NOT NULL
@@ -58,6 +61,34 @@ CREATE INDEX IF NOT EXISTS observation_member_recent ON observation (user_id, cr
 -- A remap finds notes by project, by session or by both.
 CREATE INDEX IF NOT EXISTS observation_project_session ON observation (user_id, project, memory_session_id);
 
+-- One row per note teammates can read, so that hidden notes take no place among the nearest ones. A search reads
+-- every row of its index, and the notes themselves would make that slow.
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE IF NOT EXISTS embedding (
+  note_id bigint PRIMARY KEY REFERENCES observation ON DELETE CASCADE,
+  user_id text NOT NULL,
+  -- Of title and narrative. Null while it waits for the model.
+  vector halfvec(384),
+  bits bit(384) GENERATED ALWAYS AS (binary_quantize(vector)::bit(384)) STORED
+) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_insert_scale_factor = 0.01);
+CREATE INDEX IF NOT EXISTS embedding_bits ON embedding (user_id) INCLUDE (note_id, bits) WHERE vector IS NOT NULL;
+CREATE INDEX IF NOT EXISTS embedding_waiting ON embedding (note_id) WHERE vector IS NULL;
+
+CREATE OR REPLACE FUNCTION queue_vector() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.shared_at IS NOT NULL
+    AND EXISTS (SELECT FROM share WHERE user_id = NEW.user_id AND project_key IN (NEW.project_key, '*')) THEN
+    INSERT INTO embedding (note_id, user_id) VALUES (NEW.id, NEW.user_id)
+    ON CONFLICT (note_id) DO UPDATE SET vector = NULL
+      WHERE (OLD.title, OLD.narrative) IS DISTINCT FROM (NEW.title, NEW.narrative);
+  ELSE
+    DELETE FROM embedding WHERE note_id = NEW.id;
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER queue_vector AFTER INSERT OR UPDATE OF title, narrative, project_key, shared_at ON observation
+  FOR EACH ROW EXECUTE FUNCTION queue_vector();
+
 CREATE TABLE IF NOT EXISTS work_entry (
   id bigint PRIMARY KEY DEFAULT nextval('feed_id'),
   user_id text NOT NULL REFERENCES member,
@@ -78,6 +109,9 @@ CREATE OR REPLACE VIEW feed AS
   FROM observation o JOIN member m USING (user_id)
   WHERE m.active AND o.shared_at IS NOT NULL
     AND EXISTS (SELECT 1 FROM share s WHERE s.user_id = o.user_id AND s.project_key IN (o.project_key, '*'));
+
+-- Queues the notes from before there were vectors, once. No note changes meanwhile: making the trigger locked them.
+INSERT INTO embedding (note_id, user_id) SELECT id, user_id FROM feed WHERE NOT EXISTS (SELECT FROM embedding);
 
 CREATE OR REPLACE VIEW work_feed AS
   SELECT w.id, w.user_id, w.doc_id, w.project, w.project_key, w.list_name, w.fields, w.created_at, w.shared_at,

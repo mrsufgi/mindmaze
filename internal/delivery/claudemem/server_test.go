@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +47,11 @@ type hub struct {
 
 func newHub(t *testing.T) *hub {
 	t.Helper()
+	return newHubWith(t, nil)
+}
+
+func newHubWith(t *testing.T, model postgres.Model) *hub {
+	t.Helper()
 	server := os.Getenv("TEST_DATABASE_URL")
 	if server == "" {
 		if testing.Short() {
@@ -66,7 +73,7 @@ func newHub(t *testing.T) *hub {
 		t.Fatal(err)
 	}
 	address.Path = "/" + name
-	store, err := postgres.Open(ctx, address.String())
+	store, err := postgres.Open(ctx, address.String(), model)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,6 +206,17 @@ func (h *hub) find(filter string) []string {
 	return titles
 }
 
+// untilItWaits returns once a change waits for a lock of tx, or is done without waiting.
+func (h *hub) untilItWaits(tx pgx.Tx, changed <-chan error) {
+	h.Helper()
+	for waits := false; !waits && len(changed) == 0; {
+		if err := tx.QueryRow(h.Context(), `SELECT EXISTS (
+			SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))`).Scan(&waits); err != nil {
+			h.Fatal(err)
+		}
+	}
+}
+
 func equal[T any](t *testing.T, what string, want, got T) {
 	t.Helper()
 	if diff := cmp.Diff(want, got); diff != "" {
@@ -249,28 +267,23 @@ func TestWhoeverLeftReadsAndSyncsNothing(t *testing.T) {
 // for the other.
 func TestRevokeWaitsForASyncWithoutBlockingIt(t *testing.T) {
 	h, ctx := newHub(t), t.Context()
-	sync, err := h.db.Begin(ctx)
+	page, err := h.db.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = sync.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+	if _, err = page.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = sync.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('dana'))`); err != nil {
+	if _, err = page.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('dana'))`); err != nil {
 		t.Fatal(err)
 	}
 	revoked := make(chan error, 1)
 	go func() { revoked <- h.store.Revoke(ctx, "dana") }()
-	for waiting := false; !waiting; {
-		if err = sync.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)`).
-			Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err = sync.Exec(ctx, `SELECT FROM member WHERE user_id = 'dana' FOR KEY SHARE`); err != nil {
+	h.untilItWaits(page, revoked)
+	if _, err = page.Exec(ctx, `SELECT FROM member WHERE user_id = 'dana' FOR KEY SHARE`); err != nil {
 		t.Errorf("revoke holds the row the sync needs: %v", err)
 	}
-	if err = sync.Rollback(ctx); err != nil {
+	if err = page.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = <-revoked; err != nil {
@@ -553,4 +566,437 @@ func TestMemoriesComeInPages(t *testing.T) {
 	if status, _ := h.call(http.MethodGet, "/api/teambrain/cli/memories?id=99999999", "omar", nil); status != http.StatusNotFound {
 		t.Errorf("an unknown note: %d", status)
 	}
+}
+
+// topics is a model that knows a few words. Words with the same number mean the same.
+type topics map[string]int
+
+func (known topics) Question(text string) ([]float32, error) { return known.Note(text) }
+
+func (known topics) Note(text string) ([]float32, error) {
+	numbers := make([]float32, 384)
+	for word := range strings.FieldsSeq(strings.ToLower(text)) {
+		numbers[known[strings.Trim(word, ".,?")]] = 1
+	}
+	// Number 0 is for words it does not know.
+	numbers[0] = 0
+	if slices.Max(numbers) == 0 {
+		numbers[0] = 1
+	}
+	return numbers, nil
+}
+
+var pottery = topics{"kiln": 1, "furnace": 1, "glaze": 2, "cat": 3, "kitten": 3}
+
+// fill makes every vector that is missing.
+func (h *hub) fill() {
+	h.Helper()
+	ctx, cancel := context.WithTimeout(h.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		made, err := h.store.FillVectors(ctx)
+		if err != nil {
+			h.Fatal(err)
+		}
+		if made == 0 {
+			return
+		}
+	}
+}
+
+// ask returns the titles in the answer to a question.
+func (h *hub) ask(question string) []string {
+	h.Helper()
+	var answer struct {
+		Results []struct {
+			Title string `json:"title"`
+		} `json:"results"`
+	}
+	text := h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": question, "limit": 5})
+	if err := json.Unmarshal([]byte(text), &answer); err != nil {
+		h.Fatal(err)
+	}
+	titles := make([]string, 0, len(answer.Results))
+	for _, found := range answer.Results {
+		titles = append(titles, found.Title)
+	}
+	return titles
+}
+
+func TestAQuestionFindsNotesThatMeanTheSame(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	h.share("omar", nil)
+	h.push("dana", "1", 0, note("a", "The furnace is cold", ""), note("b", "A cat", ""))
+	h.push("omar", "1", 0, note("a", "Our furnace", ""))
+	equal(t, "before there are vectors", []string{}, h.ask("which kiln"))
+	h.fill()
+	equal(t, "by meaning", []string{"Our furnace", "The furnace is cold"}, h.ask("which kiln"))
+	equal(t, "of one person", []string{"The furnace is cold"}, h.ask("which kiln, Dana"))
+	equal(t, "a question nobody wrote about", []string{}, h.ask("which glaze"))
+	equal(t, "found both ways", "The furnace is cold", h.ask("kiln cold")[0])
+
+	h.push("dana", "1", 2, note("a", "The bowl is cold", ""))
+	equal(t, "after an edit, before its vector", []string{"Our furnace"}, h.ask("which kiln"))
+	h.fill()
+	equal(t, "after an edit", []string{"Our furnace"}, h.ask("which kiln"))
+	h.push("dana", "1", 3, note("b", "Day one", `,"narrative":"A cat"`))
+	h.fill()
+	h.push("dana", "1", 4, note("b", "Day one", `,"narrative":"A cat"`))
+	equal(t, "sent again, needs no new vector", []string{"Day one"}, h.ask("which kitten"))
+	h.push("dana", "1", 5, note("b", "Day one", `,"narrative":"A glaze"`))
+	h.fill()
+	equal(t, "after an edit of the text", []string{}, h.ask("which kitten"))
+	h.push("dana", "2", 0, note("y", "A furnace with a cat", ""), note("z", "Day two", `,"narrative":"A new furnace"`))
+	h.fill()
+	equal(t, "after a new epoch", []string{"A furnace with a cat", "Our furnace", "Day two"}, h.ask("which kiln and kitten"))
+}
+
+// Omar's older note is the near one. His later note shares one word with the question, and must not speak for him.
+func TestEveryoneWithANearNoteIsInTheAnswer(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	h.share("omar", nil)
+	h.push("omar", "1", 0, note("a", "Our furnace", ""), note("b", "A cold and very long and rainy day by the river in autumn", ""))
+	bodies := make([]string, 0, 8)
+	for i := range 8 {
+		bodies = append(bodies, note(strconv.Itoa(i), fmt.Sprint("Cold kiln ", i), ""))
+	}
+	h.push("dana", "1", 0, bodies...)
+	h.fill()
+	if titles := h.ask("cold kiln"); !slices.Contains(titles, "Our furnace") {
+		t.Errorf("the near note of Omar is missing: %q", titles)
+	}
+}
+
+// A search looks at each person's nearest notes, so that whoever wrote most about a subject does not hide the others.
+func TestManyNearerNotesOfOnePersonLeaveRoomForTheOthers(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	h.share("omar", nil)
+	h.push("omar", "1", 0, note("a", "A furnace and a glaze", ""))
+	bodies := make([]string, 0, 2101)
+	bodies = append(bodies, note("a", "A cat", ""))
+	for i := range 2100 {
+		bodies = append(bodies, note(strconv.Itoa(i), fmt.Sprint("Furnace ", i), ""))
+	}
+	h.push("dana", "1", 0, bodies...)
+	h.fill()
+	if titles := h.ask("which kiln"); !slices.Contains(titles, "A furnace and a glaze") {
+		t.Errorf("the note of Omar is missing: %q", titles)
+	}
+	equal(t, "the near one of many", []string{"A cat"}, h.ask("which kitten"))
+	h.push("dana", "1", 2101, note("z", "The latest furnace", ""))
+	h.fill()
+	equal(t, "the latest of many that are as near", "The latest furnace", h.ask("which kiln")[0])
+}
+
+// crowd is a model that counts how many questions it reads at once.
+type crowd struct {
+	topics
+	reading, most *atomic.Int32
+}
+
+func (m crowd) Question(text string) ([]float32, error) {
+	defer m.reading.Add(-1)
+	if reading := m.reading.Add(1); reading > m.most.Load() {
+		m.most.Store(reading)
+	}
+	time.Sleep(20 * time.Millisecond)
+	return m.topics.Question(text)
+}
+
+// Reading a long question takes much memory. A burst of them has to wait for its turn like the searches do.
+func TestABurstOfQuestionsIsReadAFewAtATime(t *testing.T) {
+	model := crowd{pottery, new(atomic.Int32), new(atomic.Int32)}
+	h := newHubWith(t, model)
+	var burst sync.WaitGroup
+	for range 20 {
+		burst.Go(func() {
+			if status, answer := h.call(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": "which kiln"}); status != http.StatusOK {
+				t.Errorf("%d %s", status, answer)
+			}
+		})
+	}
+	burst.Wait()
+	if most := model.most.Load(); most < 1 || most > 2 {
+		t.Errorf("%d questions were read at once", most)
+	}
+}
+
+// picky is a model that cannot read some texts.
+type picky struct{ topics }
+
+func (m picky) Note(text string) ([]float32, error) {
+	if strings.Contains(text, "unreadable") {
+		return nil, errors.New("broken")
+	}
+	return m.topics.Note(text)
+}
+
+func (m picky) Question(text string) ([]float32, error) { return m.Note(text) }
+
+func TestAQuestionTheModelCannotReadIsLogged(t *testing.T) {
+	h := newHubWith(t, picky{pottery})
+	if status, _ := h.call(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": "unreadable kiln"}); status != http.StatusInternalServerError {
+		t.Errorf("%d", status)
+	}
+	if !strings.Contains(h.logs.String(), `"error":"reading a question: broken"`) {
+		t.Errorf("the log does not say why:\n%s", h.logs)
+	}
+}
+
+func TestANoteTheModelCannotReadHoldsUpNoOther(t *testing.T) {
+	h := newHubWith(t, picky{pottery})
+	h.share("dana", nil)
+	h.push("dana", "1", 0, note("a", "An unreadable furnace", ""))
+	for _, want := range []struct {
+		titles  []string
+		failure string
+	}{
+		// A model that reads nothing may be broken, so the note keeps its place in the queue.
+		{[]string{}, "reading note 1: broken"},
+		{[]string{"A furnace"}, "reading note 1: broken"},
+		{[]string{"A furnace"}, ""},
+	} {
+		_, err := h.store.FillVectors(t.Context())
+		if want.failure == "" && err != nil || want.failure != "" && postgres.ErrorCode(err) != want.failure {
+			t.Errorf("%v, want %q", err, want.failure)
+		}
+		equal(t, "titles", want.titles, h.ask("which kiln"))
+		h.push("dana", "1", 1, note("b", "A furnace", ""))
+	}
+}
+
+// interrupted is a model that is slow enough for something to happen while it reads its first note.
+type interrupted struct {
+	topics
+	happens *func()
+}
+
+func (m interrupted) Note(text string) ([]float32, error) {
+	if happens := *m.happens; happens != nil {
+		*m.happens = nil
+		go happens()
+		time.Sleep(200 * time.Millisecond)
+	}
+	return m.topics.Note(text)
+}
+
+func TestAVectorNeverLandsOnAnEditedNote(t *testing.T) {
+	edited := make(chan struct{})
+	var edit func()
+	h := newHubWith(t, interrupted{pottery, &edit})
+	h.share("dana", nil)
+	h.push("dana", "1", 0, note("a", "A furnace", ""))
+	edit = func() {
+		defer close(edited)
+		h.push("dana", "1", 1, note("a", "A cat", ""))
+	}
+	h.fill()
+	<-edited
+	h.fill()
+	equal(t, "kiln", []string{}, h.ask("which kiln"))
+	equal(t, "cat", []string{"A cat"}, h.ask("which cat"))
+}
+
+func TestVectorsDoNotWaitForAnEdit(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	h.push("dana", "1", 0, note("a", "A furnace", ""), note("b", "A cat", ""))
+	edit, err := h.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = edit.Exec(t.Context(), `UPDATE observation SET title = 'A glaze' WHERE title = 'A furnace'`); err != nil {
+		t.Fatal(err)
+	}
+	h.fill()
+	equal(t, "cat", []string{"A cat"}, h.ask("which cat"))
+	if err = edit.Commit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h.fill()
+	equal(t, "kiln", []string{}, h.ask("which kiln"))
+	equal(t, "glaze", []string{"A glaze"}, h.ask("which glaze"))
+}
+
+func TestNotesFromBeforeThereWereVectorsGetOne(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", []string{"webapp"})
+	h.push("dana", "1", 0, note("a", "A furnace", ""), strings.Replace(note("b", "PRIVATE furnace", ""), "webapp", "home", 1))
+	if _, err := h.db.Exec(t.Context(), `DELETE FROM embedding`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.Migrate(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	h.fill()
+	equal(t, "titles", []string{"A furnace"}, h.ask("which kiln"))
+}
+
+// Only the nearest notes of each person are looked at. Those that teammates cannot read must not be among them.
+func TestHiddenNotesTakeNoPlaceAmongTheNearest(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		shared []string
+		hide   func(*hub)
+	}{
+		"never shared":     {[]string{"public"}, func(*hub) {}},
+		"no longer shared": {[]string{"public", "webapp"}, func(h *hub) { h.share("dana", []string{"public"}) }},
+		"moved to a private project": {[]string{"public", "webapp"}, func(h *hub) {
+			h.push("dana", "1", 1002, `{"kind":"mutation","id":"m","mutation":{"op":"remap_project","where":{"project":"webapp"},"fields":{"project":"home"}}}`)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHubWith(t, pottery)
+			h.share("dana", tt.shared)
+			bodies := make([]string, 0, 1002)
+			bodies = append(bodies, strings.Replace(note("a", "A furnace and a glaze", ""), "webapp", "public", 1))
+			for i := range 1001 {
+				bodies = append(bodies, note(strconv.Itoa(i), "PRIVATE furnace", ""))
+			}
+			h.push("dana", "1", 0, bodies...)
+			h.fill()
+			tt.hide(h)
+			h.fill()
+			equal(t, "titles", []string{"A furnace and a glaze"}, h.ask("which kiln"))
+		})
+	}
+}
+
+// Whatever changes what a member shares takes the member's lock. Were one of them to go ahead while the member's
+// access ends, it would share again what was just hidden.
+func TestNothingIsSharedWhileAccessEnds(t *testing.T) {
+	for name, change := range map[string]func(context.Context, *postgres.Store) error{
+		"share": func(ctx context.Context, store *postgres.Store) error {
+			return store.SetShares(ctx, "dana", []string{"webapp"})
+		},
+		"share older notes": func(ctx context.Context, store *postgres.Store) error {
+			_, err := store.ShareOlder(ctx, "dana", 7)
+			return err
+		},
+		"open": func(ctx context.Context, store *postgres.Store) error {
+			_, _, err := store.OpenOlder(ctx, "dana")
+			return err
+		},
+		"start": func(ctx context.Context, store *postgres.Store) error {
+			_, err := store.Migrate(ctx, "")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, ctx := newHub(t), t.Context()
+			h.share("dana", []string{"webapp"})
+			yesterday := strconv.FormatInt(time.Now().Add(-24*time.Hour).UnixMilli(), 10)
+			h.push("dana", "1", 0, note("a", "new", ""), strings.Replace(note("b", "older", ""), "4102444800000", yesterday, 1))
+			// As in a database from before there were vectors.
+			if _, err := h.db.Exec(ctx, `DELETE FROM embedding`); err != nil {
+				t.Fatal(err)
+			}
+			end, err := h.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, statement := range []string{
+				`SELECT pg_advisory_xact_lock(hashtext('dana'))`,
+				`UPDATE member SET active = false WHERE user_id = 'dana'`,
+				`DELETE FROM share`,
+				`UPDATE observation SET shared_at = NULL`,
+			} {
+				if _, err = end.Exec(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := make(chan error, 1)
+			go func() { changed <- change(ctx, h.store) }()
+			h.untilItWaits(end, changed)
+			if err = end.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-changed; err != nil && !errors.Is(err, memory.ErrNotFound) && !errors.Is(err, memory.ErrNotSharing) {
+				t.Error(err)
+			}
+			var left string
+			if err = h.db.QueryRow(ctx, `SELECT format('%s shares, %s vectors, %s shared notes', (SELECT count(*) FROM share),
+				(SELECT count(*) FROM embedding), (SELECT count(*) FROM observation WHERE shared_at IS NOT NULL))`).Scan(&left); err != nil {
+				t.Fatal(err)
+			}
+			equal(t, "left", "0 shares, 0 vectors, 0 shared notes", left)
+		})
+	}
+}
+
+func TestTheLatestNotesGetTheirVectorsFirst(t *testing.T) {
+	h := newHubWith(t, pottery)
+	h.share("dana", nil)
+	bodies := make([]string, 0, 17)
+	for i := range 17 {
+		bodies = append(bodies, note(strconv.Itoa(i), fmt.Sprint("Furnace ", i), ""))
+	}
+	h.push("dana", "1", 0, bodies...)
+	if _, err := h.store.FillVectors(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "the latest", "Furnace 16", h.ask("which kiln")[0])
+}
+
+// Joining takes the invite and then the member. Were the others to take them the other way round, each would wait for
+// the other.
+func TestNothingBlocksAJoin(t *testing.T) {
+	for name, change := range map[string]func(context.Context, *postgres.Store) error{
+		"revoke": func(ctx context.Context, store *postgres.Store) error { return store.Revoke(ctx, "omar") },
+		"leave":  func(ctx context.Context, store *postgres.Store) error { return store.Leave(ctx, "omar") },
+		"invite": func(ctx context.Context, store *postgres.Store) error {
+			return store.Invite(ctx, memory.Member{ID: "omar", Name: "Omar", Role: "member"}, "third invite")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, ctx := newHub(t), t.Context()
+			if err := h.store.Invite(ctx, memory.Member{ID: "omar", Name: "Omar", Role: "member"}, "second invite"); err != nil {
+				t.Fatal(err)
+			}
+			join, err := h.db.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = join.Exec(ctx, `UPDATE invite SET used_at = now() WHERE used_at IS NULL`); err != nil {
+				t.Fatal(err)
+			}
+			changed := make(chan error, 1)
+			go func() { changed <- change(ctx, h.store) }()
+			h.untilItWaits(join, changed)
+			if _, err = join.Exec(ctx, `SET LOCAL lock_timeout = '2s'; UPDATE member SET active = true WHERE user_id = 'omar'`); err != nil {
+				t.Errorf("the member is locked: %v", err)
+			}
+			if err = join.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-changed; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestServersCanStartTogether(t *testing.T) {
+	h := newHub(t)
+	if _, err := h.db.Exec(t.Context(), `DELETE FROM team`); err != nil {
+		t.Fatal(err)
+	}
+	var servers sync.WaitGroup
+	for range 5 {
+		servers.Go(func() {
+			if _, err := h.store.Migrate(t.Context(), "Test team"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	servers.Wait()
+	var teams int
+	if err := h.db.QueryRow(t.Context(), `SELECT count(*) FROM team`).Scan(&teams); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, "teams", 1, teams)
 }

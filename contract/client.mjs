@@ -553,6 +553,18 @@ check(
 		(await searchText('ki\0ln kiln/zzyzxq')).includes('Kiln minimums'),
 	'a file name, a tag, a stray NUL and words joined by a slash find their notes',
 );
+const missing = 'SELECT count(*) FROM embedding WHERE vector IS NULL';
+const patience = Date.now() + 60_000;
+while ((await teamDb(missing)) !== '0' && Date.now() < patience) await Bun.sleep(200);
+check((await teamDb(missing)) === '0', 'every shared note gets its vector within a minute');
+const pets = await searchText('two pets that ran into each other');
+check(
+	part(pets, 'Ada').includes('Two animals') && /No close match: .*Grace/.test(pets),
+	'a question finds a note that says the same in other words',
+	pets,
+);
+const mortgage = await searchText('mortgage rates in Norway');
+check(!mortgage.includes('#'), 'a question nobody wrote about finds nothing', mortgage);
 const both = await top('Ada Grace', 2);
 check(
 	part(both, 'Ada').includes('Two animals') &&

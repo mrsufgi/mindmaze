@@ -22,6 +22,7 @@ import (
 	"github.com/mrsufgi/mindmaze/internal/config"
 	"github.com/mrsufgi/mindmaze/internal/delivery/claudemem"
 	"github.com/mrsufgi/mindmaze/internal/domain/memory"
+	"github.com/mrsufgi/mindmaze/internal/gateway/embedding"
 	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
 )
 
@@ -45,8 +46,14 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	var model postgres.Model
+	if args[0] == "serve" && cfg.ModelDir != "" {
+		if model, err = embedding.Open(cfg.ModelDir); err != nil {
+			return err
+		}
+	}
 	// Nothing closes the store. That would wait for every open query, and the end of the process does it at once.
-	store, err := postgres.Open(ctx, cfg.DatabaseURL)
+	store, err := postgres.Open(ctx, cfg.DatabaseURL, model)
 	if err != nil {
 		return err
 	}
@@ -109,6 +116,9 @@ func serve(ctx context.Context, cfg *config.Config, store *postgres.Store, team 
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
+	if cfg.ModelDir != "" {
+		go keepVectors(ctx, store, log)
+	}
 	log.Info("ready", zap.String("url", "http://"+listener.Addr().String()))
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
@@ -124,4 +134,20 @@ func serve(ctx context.Context, cfg *config.Config, store *postgres.Store, team 
 		return fmt.Errorf("stopping: %w", err)
 	}
 	return nil
+}
+
+// keepVectors makes the vectors that are missing, the latest notes first, until ctx ends. It uses one processor.
+func keepVectors(ctx context.Context, store *postgres.Store, log *zap.Logger) {
+	for ctx.Err() == nil {
+		made, err := store.FillVectors(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Error("vectors_failed", zap.String("error", postgres.ErrorCode(err)))
+		}
+		if made == 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}
 }
