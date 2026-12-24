@@ -18,8 +18,9 @@ const tb = await import(`${SRC}/shared/teambrain.ts`);
 const install = await import(`${SRC}/npx-cli/commands/install.ts`);
 
 const ORIGIN = process.env.CMEM_PRO_ORIGIN;
-/** The server under test, a path or a name. */
+/** The server under test, a path or a name, and its database. */
 const SERVER = process.env.MINDMAZE;
+const DATABASE = process.env.MINDMAZE_DATABASE;
 const T = 15_000;
 let failed = 0;
 const check = (ok, name, detail) => {
@@ -149,7 +150,7 @@ function openDevice(name, ready) {
 
 const psql = async (database, query) =>
 	(await $`runuser -u postgres -- psql -XAtd ${database} -c ${query}`.text()).trim();
-const teamDb = (query) => psql('mindmaze', query);
+const teamDb = (query) => psql(DATABASE, query);
 
 const projectorSecret = process.env.CMEM_INTERNAL_PROJECTOR_SECRET;
 /** Sends one page of notes as the sync service does. */

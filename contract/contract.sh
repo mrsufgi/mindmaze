@@ -2,7 +2,7 @@
 # Starts Postgres, the claude-mem sync service and the server under test, and runs the claude-mem client against them.
 set -euo pipefail
 
-export MINDMAZE=${MINDMAZE:-mindmaze}
+export MINDMAZE=${MINDMAZE:-mindmaze} MINDMAZE_DATABASE=mindmaze
 export CMEM_PRO_ORIGIN=http://127.0.0.1:8443
 CMEM_INTERNAL_PROJECTOR_SECRET=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
 export CMEM_INTERNAL_PROJECTOR_SECRET
