@@ -1,0 +1,127 @@
+// Command mindmaze is the server a team's memory clients share notes through.
+//
+//	mindmaze serve
+//	mindmaze invite <user-id> <display name> [owner]
+//	mindmaze open <user-id>
+//	mindmaze revoke <user-id>
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/mrsufgi/mindmaze/internal/config"
+	"github.com/mrsufgi/mindmaze/internal/delivery/claudemem"
+	"github.com/mrsufgi/mindmaze/internal/domain/memory"
+	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
+)
+
+var errUsage = errors.New("usage: mindmaze serve | invite <user-id> <display name> [owner] | open <user-id> | revoke <user-id>")
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:])
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	// Nothing closes the store. That would wait for every open query, and the end of the process does it at once.
+	store, err := postgres.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	team, err := store.Migrate(ctx, cfg.TeamName)
+	if err != nil {
+		return err
+	}
+
+	switch command := args[0]; {
+	case command == "serve" && len(args) == 1:
+		return serve(ctx, cfg, store, team)
+	case command == "invite" && (len(args) == 3 || len(args) == 4):
+		return invite(ctx, cfg, store, args[1:])
+	case command == "open" && len(args) == 2:
+		return openOlder(ctx, store, args[1])
+	case command == "revoke" && len(args) == 2:
+		return store.Revoke(ctx, args[1])
+	}
+	return errUsage
+}
+
+func openOlder(ctx context.Context, store *postgres.Store, memberID string) error {
+	notes, entries, err := store.OpenOlder(ctx, memberID)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(os.Stdout, "opened %d notes and %d work list entries\n", notes, entries)
+	return err
+}
+
+func invite(ctx context.Context, cfg *config.Config, store *postgres.Store, args []string) error {
+	member := memory.Member{ID: args[0], Name: args[1], Role: "member"}
+	if len(args) == 3 {
+		member.Role = args[2]
+	}
+	link, err := claudemem.Invite(ctx, store, cfg.PublicURL, member)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(os.Stdout, link)
+	return err
+}
+
+func serve(ctx context.Context, cfg *config.Config, store *postgres.Store, team memory.Team) error {
+	log, err := cfg.BuildLogger()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = log.Sync() }()
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", net.JoinHostPort(cfg.Host, cfg.Port))
+	if err != nil {
+		return fmt.Errorf("listening: %w", err)
+	}
+	server := &http.Server{
+		Handler:           claudemem.New(store, team, cfg.PublicURL, cfg.ProjectorSecret, log).Handler(),
+		ErrorLog:          zap.NewStdLog(log),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+	}
+	log.Info("ready", zap.String("url", "http://"+listener.Addr().String()))
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(listener) }()
+	select {
+	case err = <-failed:
+		return fmt.Errorf("serving: %w", err)
+	case <-ctx.Done():
+	}
+	// The signal ended ctx, and open requests still get time to finish.
+	grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err = server.Shutdown(grace); err != nil {
+		return fmt.Errorf("stopping: %w", err)
+	}
+	return nil
+}

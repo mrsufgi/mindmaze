@@ -1,0 +1,245 @@
+# See: https://golangci-lint.run/docs/configuration/
+# Based on: https://gist.github.com/maratori/47a4d00457a92aa426dbd48a18776322
+
+version: '2'
+
+run:
+  timeout: 5m
+  tests: true
+  relative-path-mode: gitroot
+
+issues:
+  max-same-issues: 50
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/mrsufgi/mindmaze
+
+linters:
+  default: standard
+  enable:
+    # Bug detection
+    - asasalint
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errcheck
+    - errchkjson
+    - errorlint
+    - exhaustive
+    - fatcontext
+    - makezero
+    - nilerr
+    - nilnil
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - staticcheck
+
+    # Style & conventions
+    - asciicheck
+    - canonicalheader
+    - containedctx
+    - dogsled
+    - errname
+    - forbidigo
+    - goconst
+    - gocritic
+    - godot
+    - goprintffuncname
+    - govet
+    - ineffassign
+    - mirror
+    - nakedret
+    - nolintlint
+    - predeclared
+    - revive
+    - unconvert
+    - unused
+    - usestdlibvars
+    - whitespace
+
+    # Security
+    - gosec
+
+    # Performance
+    - perfsprint
+    - prealloc
+
+    # Complexity
+    - cyclop
+    - funlen
+    - gocognit
+    - gocyclo
+    - nestif
+
+    # Imports
+    - depguard
+    - gomoddirectives
+
+    # Testing
+    - testifylint
+    - tparallel
+    - usetesting
+
+  disable:
+    - exhaustruct_v5
+    - gochecknoglobals
+    - gochecknoinits
+    - ireturn
+    - varnamelen
+    - wrapcheck
+    - wsl_v5
+
+  settings:
+    cyclop:
+      max-complexity: 20
+      package-average: 10.0
+
+    depguard:
+      rules:
+        main:
+          files:
+            - $all
+          deny:
+            - pkg: github.com/golang/protobuf
+              desc: Use google.golang.org/protobuf instead
+        structured-logging:
+          files:
+            - '!**/main.go'
+          deny:
+            - pkg: log$
+              desc: Use log/slog for structured logging
+
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+
+    exhaustive:
+      check:
+        - switch
+        - map
+      default-signifies-exhaustive: true
+
+    funlen:
+      lines: 100
+      statements: 60
+      ignore-comments: true
+
+    gocognit:
+      min-complexity: 25
+
+    goconst:
+      min-len: 3
+      min-occurrences: 3
+
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+      disabled-checks:
+        - whyNoLint
+      settings:
+        captLocal:
+          paramsOnly: false
+        rangeValCopy:
+          sizeThreshold: 128
+        hugeParam:
+          sizeThreshold: 256
+
+    gocyclo:
+      min-complexity: 20
+
+    godot:
+      scope: toplevel
+      period: true
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+      settings:
+        shadow:
+          strict: true
+
+    nakedret:
+      max-func-lines: 30
+
+    nestif:
+      min-complexity: 5
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+      allow-no-explanation:
+        - funlen
+        - gocognit
+        - lll
+
+    perfsprint:
+      strconcat: false
+
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: exported
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: package-comments
+        - name: package-naming
+        - name: range
+        - name: receiver-naming
+        - name: redefines-builtin-id
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: unused-parameter
+        - name: var-declaration
+        - name: var-naming
+
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+
+    gomoddirectives:
+      replace-local: true
+
+    usetesting:
+      os-temp-dir: true
+
+  exclusions:
+    warn-unused: true
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # Relax rules for test files
+      - path: "_test\\.go"
+        linters:
+          - bodyclose
+          - dupl
+          - errcheck
+          - funlen
+          - gocognit
+          - goconst
+          - gosec
+          - noctx

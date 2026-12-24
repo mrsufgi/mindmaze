@@ -62,7 +62,7 @@ groups inside a company are teams: a member, a sharing choice and a note's visib
 
 ## Order of work
 
-1. The Go server with everything the claude-mem client needs, and word search. The contract test decides when it is done.
+1. Done: the Go server with everything the claude-mem client needs, and word search.
 2. Vectors: the column, the background worker, the merged search.
 3. Filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
 4. Teams inside a company.
