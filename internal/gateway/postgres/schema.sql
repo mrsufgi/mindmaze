@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS share (
   PRIMARY KEY (user_id, project_key)
 );
 
+-- Postgres does not count the rows of tables this small by itself. It then expects hundreds of people, and reads every
+-- note to show the latest few. Now it counts them within two minutes.
+ALTER TABLE member SET (autovacuum_analyze_threshold = 0);
+ALTER TABLE share SET (autovacuum_analyze_threshold = 0);
+
 CREATE TABLE IF NOT EXISTS checkpoint (
   user_id text PRIMARY KEY REFERENCES member,
   epoch text NOT NULL,
