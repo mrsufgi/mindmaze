@@ -121,8 +121,33 @@ project, which takes 75 ms. A session longer than that can hide older ones and i
 
 ## Teams
 
-Today there is one team. claude-mem's client can already belong to several and chooses the shared projects per team, so
-groups inside a company are teams: a member, a sharing choice and a note's visibility each belong to a team.
+A server holds one company. Its people can form teams, and a note is read by the teams its author shares it with.
+
+```
+team        id, name                               the first one is the company: an invite leads into it
+member      user_id, display_name, role, token     a person, once, however many teams they are in
+membership  team, member                           who is in which team
+share       team, member, project, since           what a member shows a team, and from when
+```
+
+- **Who reads a note.** A member reads a note when its author shares the note's project with a team both are in, and the
+  note was written after `since`. That is the only rule, and nothing about it is stored with the note. Sharing, taking
+  back and leaving a team change a few rows of `share`, however many notes there are.
+- **Taking back.** A project that is shared again starts at that moment, so what was taken back stays private. Sharing
+  older notes moves `since` back.
+- **Moving a note.** A note is read by whoever reads the project it is in now. Moving it to a private project hides it.
+- **One way to read.** Every read names the teams it is for: `feed(teams)` replaces the view, so a query cannot forget
+  to ask who is reading. The server takes the teams from who signed in, never from the request alone.
+- **The client.** claude-mem names a team when it shows a board or changes what is shared, and none when an agent
+  searches or a session starts. Without a name the answer covers all the teams of whoever asks. A name of a team they
+  are not in is answered as if it did not exist.
+- **Who is in the answer.** Names, the list of projects, the count of seats and "no close match" cover the same teams as
+  the notes. A person who shares nothing with the reader's teams is not mentioned.
+- **Search.** Each person's nearest 1,000 notes are picked among those the reader may see. So the table of vectors holds
+  the project and the time of every note, and a vector for each note except those of the three private types.
+- **Commands.** `mindmaze add <team> <user-id>...` puts people in a team and makes it when it is new.
+  `mindmaze remove <team> <user-id>` takes one out. A new team sees nothing until its members choose what to share with
+  it, in claude-mem with `teambrain share --team <id>`.
 
 ## Order of work
 
