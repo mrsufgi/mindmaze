@@ -54,6 +54,8 @@ client uploads them again.
 - The same trigger takes a note out of `embedding` when it is hidden or moved to a private project. A search looks at
   each person's nearest 1,000 only, so hidden notes must not be among them.
 - A note without a vector is still found by its words. Without `MODEL_DIR` the whole search is by words.
+- The model runs inside the server. ONNX Runtime reports how it is used to Microsoft unless it is told not to. The
+  server tells it, and the contract test fails when a report leaves.
 - Vectors of two models cannot be compared. After a change of model, run `UPDATE embedding SET vector = NULL` once.
 
 ## Search

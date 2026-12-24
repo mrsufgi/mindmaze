@@ -5,6 +5,7 @@ package embedding
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 
 	ort "github.com/yalue/onnxruntime_go"
@@ -28,6 +29,10 @@ func Open(folder string) (*Model, error) {
 	words, err := openWordPiece(filepath.Join(folder, "tokenizer.json"))
 	if err != nil {
 		return nil, fmt.Errorf("opening the vocabulary: %w", err)
+	}
+	// Else the library reports how it is used to its maker.
+	if err = os.Setenv("ORT_DISABLE_TELEMETRY", "1"); err != nil {
+		return nil, fmt.Errorf("turning off ONNX Runtime's reports: %w", err)
 	}
 	ort.SetSharedLibraryPath(filepath.Join(folder, "libonnxruntime.so"))
 	if err = ort.InitializeEnvironment(); err != nil {

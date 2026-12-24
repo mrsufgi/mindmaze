@@ -3,7 +3,7 @@
  * as a reverse proxy gives them. Runs inside the `contract` image (contract.sh).
  */
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { appendFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,6 +30,19 @@ const check = (ok, name, detail) => {
 	);
 };
 const run = async (...args) => (await $`${SERVER} ${args}`.text()).trim();
+// ONNX Runtime reports to its maker unless it is told not to. In here that address is this listener.
+let reports = 0;
+appendFileSync('/etc/hosts', '127.0.0.1 mobile.events.data.microsoft.com\n');
+const maker = Bun.listen({
+	hostname: '127.0.0.1',
+	port: 443,
+	socket: {
+		open() {
+			reports++;
+		},
+		data() {},
+	},
+});
 const must = (r) => {
 	if (!r.ok) throw new Error(`client refused: ${JSON.stringify(r)}`);
 	return r.value;
@@ -728,5 +741,9 @@ check(nobody.exitCode !== 0, 'revoking a name that is not a member fails', nobod
 
 ada.close();
 grace.close();
+// Its first report comes about 9 seconds after the server starts.
+await Bun.sleep(Math.max(0, 15_000 - performance.now()));
+maker.stop(true);
+check(reports === 0, "the model's library reports nothing to its maker", reports);
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASSED');
 process.exitCode = failed ? 1 : 0;
