@@ -1715,6 +1715,37 @@ func TestOpenOlderInOneTeam(t *testing.T) {
 	}
 }
 
+// Postgres expects to meet any word soon and would read note after note for one that nobody wrote.
+func TestAWordNobodyWroteDoesNotReadEveryNote(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	if _, err := h.db.Exec(t.Context(), `
+		INSERT INTO observation (user_id, doc_id, project, project_key, type, title, created_at, search)
+		SELECT 'dana', n::text, 'webapp', 'webapp', 'decision', 'Kiln ' || n, now(),
+			to_tsvector('english', 'Kiln ' || n || (SELECT string_agg(' ' || md5((n * word)::text), '') FROM generate_series(1, 20) word))
+		FROM generate_series(1, 20000) n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(t.Context(), `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	search, err := os.ReadFile("../../gateway/postgres/search.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.db.Query(t.Context(), "EXPLAIN "+string(search), "furnace", []string{}, 10, nil, nil, nil, nil, []string{h.teamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := strings.Join(lines, "\n"); regexp.MustCompile(`Seq Scan on observation.*\n +Filter: .*search @@`).MatchString(plan) {
+		t.Fatal(plan)
+	}
+}
+
 func TestFeedInlines(t *testing.T) {
 	h := newHub(t)
 	for _, query := range []string{

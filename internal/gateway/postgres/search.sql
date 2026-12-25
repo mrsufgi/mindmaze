@@ -26,9 +26,12 @@ WITH kept AS MATERIALIZED (
     -- Reads the notes the filters leave or the notes that hold the word, whichever are fewer.
     WHEN num_nonnulls($5, $6, $7) > 0 AND t.asked < coalesce(c.share, 0.005) * t.every THEN EXISTS (
       SELECT FROM kept WHERE (SELECT search @@ quote_literal(w.lexeme)::tsquery FROM observation o WHERE o.id = kept.id))
+    -- Without MATERIALIZED, Postgres expects to meet any word soon and reads every note for one that nobody wrote.
     ELSE EXISTS (
-      SELECT FROM feed($8, $5, $6, $7) f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
-        AND (cardinality($2) = 0 OR f.user_id = ANY ($2))) END
+      WITH holds AS MATERIALIZED (
+        SELECT FROM feed($8, $5, $6, $7) f WHERE f.search @@ quote_literal(w.lexeme)::tsquery
+          AND (cardinality($2) = 0 OR f.user_id = ANY ($2)))
+      SELECT FROM holds) END
 ), rare AS MATERIALIZED (
   -- As many words as together hold about 100,000 notes, to read about as much however large the table gets.
   -- The rarest word always counts, even one that holds more.

@@ -93,6 +93,9 @@ the list of words an agent searches with.
 The gain of both over words is +7 points on questions (95% interval 0 to +14) and within the noise on agent words.
 Comparing the whole vectors of all notes instead of their bits answers no better.
 
+These times are for notes that are already in memory. With 850,000 notes and 4 GB, the first question on a subject reads
+them from disk and takes 1 to 2 s.
+
 Naming a member in the question narrows it to their notes. The agent that asks gets better answers when it adds likely
 synonyms to the question.
 
