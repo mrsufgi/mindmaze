@@ -162,11 +162,6 @@ func toNote(op operation) (memory.Change, error) {
 	}
 	sent := op.Payload
 	title := cmp.Or(sent.Title, sent.Subtitle, "(untitled)")
-	files := slices.Concat(sent.FilesRead, sent.FilesModified)
-	for i, file := range files {
-		files[i] = strings.ReplaceAll(file, `\`, "/")
-	}
-	slices.Sort(files)
 	return memory.Change{SaveNote: &memory.Draft{
 		DocID:      op.ID,
 		SessionID:  sent.SessionID,
@@ -177,7 +172,7 @@ func toNote(op operation) (memory.Change, error) {
 		Subtitle:   sent.Subtitle,
 		Narrative:  sent.Narrative,
 		Facts:      sent.Facts,
-		Files:      slices.Compact(files),
+		Files:      memory.CleanFiles(slices.Concat(sent.FilesRead, sent.FilesModified)),
 		Words:      memory.SearchWords(append([]string{title, sent.Subtitle, sent.Narrative}, sent.Facts...)...),
 		WrittenAt:  time.UnixMilli(sent.CreatedAt),
 	}}, nil

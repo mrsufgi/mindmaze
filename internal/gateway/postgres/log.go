@@ -82,7 +82,7 @@ func savedThrough(ctx context.Context, tx pgx.Tx, page memory.Page) (int64, erro
 	case err != nil:
 		return 0, err
 	case epoch != page.Epoch:
-		return 0, deleteNotes(ctx, tx, page.MemberID)
+		return 0, deleteNotes(ctx, tx, page.MemberID, true)
 	}
 	return through, nil
 }
@@ -152,9 +152,49 @@ func moveNotes(ctx context.Context, tx pgx.Tx, memberID string, move *memory.Mov
 			project = COALESCE(NULLIF($2, ''), project),
 			project_key = CASE WHEN $2 = '' THEN project_key ELSE $3 END,
 			merged_into_project = COALESCE(NULLIF($4, ''), merged_into_project)
-		WHERE user_id = $1 AND ($5 = '' OR project = $5) AND ($6 = '' OR memory_session_id = $6)
+		WHERE user_id = $1 AND doc_id NOT LIKE 'sent:%' AND ($5 = '' OR project = $5) AND ($6 = '' OR memory_session_id = $6)
 			AND (NOT $7 OR merged_into_project IS NULL)`,
 		memberID, move.To.Project, memory.ProjectKey(move.To.Project), move.To.MergedInto,
 		move.From.Project, move.From.SessionID, move.From.NotMergedIn)
 	return err
+}
+
+// SaveSent stores a note independently of the sync log.
+func (s *Store) SaveSent(ctx context.Context, memberID string, note memory.Draft) ([]string, error) {
+	note.DocID = "sent:" + note.DocID
+	var teams []string
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockMember(ctx, tx, memberID); err != nil {
+			return err
+		}
+		if err := saveNote(ctx, tx, memberID, &note); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT t.name FROM team t JOIN membership m ON t.id = m.team_id
+			WHERE m.user_id = $1 AND EXISTS (
+				SELECT FROM feed(ARRAY[t.id]) WHERE user_id = $1 AND doc_id = $2)
+			ORDER BY t.name`, memberID, note.DocID)
+		if err != nil {
+			return err
+		}
+		teams, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("saving sent note: %w", err)
+	}
+	return teams, nil
+}
+
+// ForgetSent deletes a member's sent note.
+func (s *Store) ForgetSent(ctx context.Context, memberID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM observation WHERE user_id = $1 AND doc_id = $2`, memberID, "sent:"+id)
+	if err != nil {
+		return fmt.Errorf("forgetting sent note: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("forgetting sent note: %w", memory.ErrNotFound)
+	}
+	return nil
 }

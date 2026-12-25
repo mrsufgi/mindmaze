@@ -18,6 +18,7 @@ import (
 
 	delivery "github.com/mrsufgi/mindmaze/internal/delivery/mcp"
 	"github.com/mrsufgi/mindmaze/internal/domain/memory"
+	"github.com/mrsufgi/mindmaze/internal/gateway/embedding"
 	"github.com/mrsufgi/mindmaze/internal/gateway/postgres"
 )
 
@@ -38,6 +39,11 @@ type hub struct {
 }
 
 func newHub(t *testing.T) *hub {
+	t.Helper()
+	return newHubWith(t, nil)
+}
+
+func newHubWith(t *testing.T, model postgres.Model) *hub {
 	t.Helper()
 	address := os.Getenv("TEST_DATABASE_URL")
 	if address == "" {
@@ -64,7 +70,7 @@ func newHub(t *testing.T) *hub {
 		t.Fatal(err)
 	}
 	dbURL.Path = "/" + name
-	store, err := postgres.Open(ctx, dbURL.String(), nil)
+	store, err := postgres.Open(ctx, dbURL.String(), model)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +103,7 @@ func newHub(t *testing.T) *hub {
 	if _, _, err = store.OpenOlder(ctx, "dana", "Company"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.Apply(ctx, memory.Page{MemberID: "dana", Epoch: "1", Through: 1, Changes: []memory.Change{{Seq: 1, SaveNote: &memory.Draft{DocID: "a", Project: "pottery", Type: "decision", Title: "Glaze the bowl", Words: "Glaze the bowl", WrittenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}}}}); err != nil {
+	if _, err = store.Apply(ctx, memory.Page{MemberID: "dana", Epoch: "1", Through: 1, Changes: []memory.Change{{Seq: 1, SaveNote: &memory.Draft{DocID: "observation:a", Project: "pottery", Type: "decision", Title: "Glaze the bowl", Words: "Glaze the bowl", WrittenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}}}}); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(delivery.New(store, zap.NewNop()))
@@ -130,7 +136,8 @@ func TestSearchAndPublicHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 1 || tools.Tools[0].Name != "team_search" || !tools.Tools[0].Annotations.ReadOnlyHint ||
+	if len(tools.Tools) != 3 || tools.Tools[0].Name != "team_forget" || !*tools.Tools[0].Annotations.DestructiveHint || tools.Tools[0].Annotations.ReadOnlyHint ||
+		tools.Tools[1].Name != "team_save" || tools.Tools[1].Annotations.ReadOnlyHint || tools.Tools[2].Name != "team_search" || !tools.Tools[2].Annotations.ReadOnlyHint ||
 		session.InitializeResult().Capabilities.Tools.ListChanged {
 		t.Fatal("wrong tools")
 	}
@@ -247,5 +254,143 @@ func TestSearchArguments(t *testing.T) {
 		if !got.IsError {
 			t.Fatal("invalid arguments accepted")
 		}
+	}
+}
+
+func TestSendNotes(t *testing.T) {
+	h := newHub(t)
+	dana, omar := h.connect(t, "token-dana"), h.connect(t, "token-omar")
+	if err := h.store.SetShares(t.Context(), "omar", h.teamID, []string{"pottery"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		session *sdk.ClientSession
+		tool    string
+		args    map[string]any
+		want    string
+		failure bool
+	}{
+		{dana, "team_forget", map[string]any{"id": "observation:a"}, "no such note", true},
+		{dana, "team_save", map[string]any{"id": "a", "project": "pottery", "title": "Wheel first", "written_at": "2026-01-02T00:00:00Z"}, "Shared with Company", false},
+		{dana, "team_save", map[string]any{"id": "a", "project": "pottery", "title": "Wheel second"}, "Shared with Company", false},
+		{omar, "team_forget", map[string]any{"id": "a"}, "no such note", true},
+		{omar, "team_save", map[string]any{"id": "a", "project": "pottery", "title": "Omar's wheel"}, "Shared with Company", false},
+		{dana, "team_search", map[string]any{"query": "Dana type:note"}, "2026-01-02 [note] Wheel second", false},
+		{dana, "team_search", map[string]any{"query": "Omar type:note"}, "Omar's wheel", false},
+		{omar, "team_forget", map[string]any{"id": "a"}, "Forgotten", false},
+		{omar, "team_forget", map[string]any{"id": "a"}, "no such note", true},
+	} {
+		got, err := step.session.CallTool(t.Context(), &sdk.CallToolParams{Name: step.tool, Arguments: step.args})
+		if err != nil || got.IsError != step.failure || !strings.Contains(got.Content[0].(*sdk.TextContent).Text, step.want) {
+			t.Fatalf("%s: %v %v", step.tool, got, err)
+		}
+	}
+	if _, err := h.store.Apply(t.Context(), memory.Page{MemberID: "dana", Epoch: "2", Through: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"wheel", "glaze"} {
+		got, err := omar.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_search", Arguments: map[string]any{"query": query}})
+		if err != nil || got.IsError {
+			t.Fatalf("search: %v %v", got, err)
+		}
+		answer := got.Content[0].(*sdk.TextContent).Text
+		if query == "wheel" && !strings.Contains(answer, "Wheel second") || strings.Contains(answer, "Wheel first") || strings.Contains(answer, "Glaze the bowl") || strings.Contains(answer, "Omar's wheel") {
+			t.Fatal(answer)
+		}
+	}
+	got, err := dana.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_forget", Arguments: map[string]any{"id": "a"}})
+	if err != nil || got.IsError {
+		t.Fatalf("forget owner: %v %v", got, err)
+	}
+}
+
+func TestSentNotesUseSharedFeed(t *testing.T) {
+	folder := os.Getenv("MODEL_DIR")
+	if testing.Short() {
+		t.Skip("needs MODEL_DIR")
+	}
+	model, err := embedding.Open(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHubWith(t, model)
+	dana, omar, ivy := h.connect(t, "token-dana"), h.connect(t, "token-omar"), h.connect(t, "token-ivy")
+	for _, tt := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"id": "a", "project": "pottery", "title": "Two animals", "narrative": "A quokka met another quokka.", "files": []string{"studio/kiln.go"}}, "Shared with Company"},
+		{map[string]any{"project": "pottery", "title": "Secret kiln", "type": "sensitive"}, "Nobody"},
+		{map[string]any{"project": "garden", "title": "Secret garden"}, "Nobody"},
+	} {
+		got, callErr := dana.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_save", Arguments: tt.args})
+		if callErr != nil || got.IsError || !strings.Contains(got.Content[0].(*sdk.TextContent).Text, tt.want) {
+			t.Fatalf("save: %v %v", got, callErr)
+		}
+	}
+	if _, err = h.store.FillVectors(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		session     *sdk.ClientSession
+		query, want string
+	}{
+		{omar, "quokka", "Two animals"}, {omar, "file:kiln.go type:note since:1d", "Two animals"}, {omar, "note:2", "Two animals"},
+		{omar, "Secret", "Nothing found."}, {ivy, "file:kiln.go", "Nothing found."},
+	} {
+		got, callErr := tt.session.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_search", Arguments: map[string]any{"query": tt.query}})
+		if callErr != nil || got.IsError || !strings.Contains(got.Content[0].(*sdk.TextContent).Text, tt.want) {
+			t.Fatalf("search %s: %v %v", tt.query, got, callErr)
+		}
+	}
+	t.Run("meaning", func(t *testing.T) {
+		if _, vectorErr := h.db.Exec(t.Context(), `UPDATE observation SET search = NULL`); vectorErr != nil {
+			t.Fatal(vectorErr)
+		}
+		for _, session := range []*sdk.ClientSession{omar, ivy} {
+			got, callErr := session.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_search", Arguments: map[string]any{"query": "two pets that ran into each other"}})
+			if callErr != nil || got.IsError || strings.Contains(got.Content[0].(*sdk.TextContent).Text, "Two animals") != (session == omar) {
+				t.Fatalf("meaning: %v %v", got, callErr)
+			}
+		}
+	})
+	if err = h.store.Leave(t.Context(), "dana", h.teamID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err = h.db.QueryRow(t.Context(), `SELECT count(*) FROM observation WHERE user_id = 'dana'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("remaining notes: %d %v", count, err)
+	}
+}
+
+func TestSentArguments(t *testing.T) {
+	h := newHub(t)
+	dana := h.connect(t, "token-dana")
+	for _, args := range []map[string]any{
+		{"project": "pottery"}, {"title": "Bowl"}, {"project": "*", "title": "Bowl"}, {"project": " /branch", "title": "Bowl"},
+		{"project": "pottery", "title": "Bowl", "written_at": "bad time"}, {"project": "pottery", "title": "Bowl", "id": 123},
+		{"project": "pottery", "title": "Bowl", "user_id": "omar"}, {"project": "pottery", "title": "Bowl", "files": "bad files"},
+		{"project": "pottery", "title": "Bowl", "id": strings.Repeat("x", 201)},
+		{"project": strings.Repeat("x", 201), "title": "Bowl"},
+		{"project": "pot\x00tery", "title": "Bowl"}, {"project": "pottery", "title": "Bowl", "id": "a\nShared with Garden"},
+		{"project": "pottery", "title": "Bowl", "type": strings.Repeat("x", 101)},
+	} {
+		result, err := dana.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_save", Arguments: args})
+		if err != nil || !result.IsError {
+			t.Errorf("invalid note: %v %v", result, err)
+		}
+	}
+	result, err := dana.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_save", Arguments: map[string]any{"project": "pottery", "title": "Bo\x00wl"}})
+	if err != nil || result.IsError {
+		t.Fatalf("generated id: %v %v", result, err)
+	}
+	first, _, _ := strings.Cut(result.Content[0].(*sdk.TextContent).Text, "\n")
+	id, ok := strings.CutPrefix(first, "id: ")
+	if !ok || id == "" {
+		t.Fatal("missing generated id")
+	}
+	result, err = dana.CallTool(t.Context(), &sdk.CallToolParams{Name: "team_forget", Arguments: map[string]any{"id": id}})
+	if err != nil || result.IsError {
+		t.Fatalf("forget generated: %v %v", result, err)
 	}
 }

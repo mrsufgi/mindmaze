@@ -10,9 +10,9 @@ says how it works and what comes next.
 ## Run it
 
 You need Postgres 18 with [pgvector](https://github.com/pgvector/pgvector), where a superuser has run `CREATE EXTENSION
-vector` in mindmaze's database, and claude-mem's own sync service (`services/sync-api` in its repository), which receives
-each person's notes and passes them on. Put both servers behind one HTTPS address: `/v1` goes to the sync service, `/api`
-and `/healthz` go to mindmaze. Never expose `/internal`.
+vector` in mindmaze's database. For claude-mem, also run its own sync service (`services/sync-api` in its repository),
+which receives each person's notes and passes them on. Put both servers behind one HTTPS address: `/v1` goes to the sync
+service, `/api` and `/healthz` go to mindmaze. Never expose `/internal`.
 
 The image is for x86-64. On another processor, empty `MODEL_DIR` to search by words only.
 
@@ -72,8 +72,36 @@ url = "<PUBLIC_URL>/api/mcp"
 bearer_token_env_var = "MINDMAZE_TOKEN"
 ```
 
-The MCP server exposes the read-only tool `team_search`, with a query of up to 500 characters and an optional limit of
-1 to 50 notes (default 10). It searches all the member's teams.
+The MCP server exposes `team_search`, `team_save` and `team_forget`. The search tool is read-only, with a query of up to
+500 characters and an optional limit of 1 to 50 notes (default 10). It searches all the member's teams.
+
+## Sending notes from another program
+
+Use the token from joining above. Share a project first (include `team_id` for a member in several teams).
+This call replaces the entire list of shared projects for the team, including `*` (all current and future projects),
+so skip it if you already share the project.
+
+```sh
+curl -X POST '<PUBLIC_URL>/api/teambrain/cli/membership' \
+  -H 'Authorization: Bearer <token>' -H 'X-User-Id: <user_id>' -H 'Content-Type: application/json' \
+  -d '{"broadcasting":true,"projects":["pottery"]}'
+```
+
+Send a note directly to the stateless MCP endpoint:
+
+```sh
+curl -X POST '<PUBLIC_URL>/api/mcp' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_save",
+    "arguments":{"id":"bowl-1","project":"pottery","title":"Glaze the bowl"}}}'
+```
+
+The reply gives the sender ID and the teams that may read the note. Only project and title are required.
+Optional fields are narrative, type (defaults to note), files (an array of paths), written_at (RFC 3339, defaults
+to now, and a later time counts as now), and id (generated when omitted). Send the same id again to replace the note,
+keeping its original time. Call `team_forget` with that id to delete it. Sharing and private types work as they do for
+synced notes.
 
 ## Ask it
 

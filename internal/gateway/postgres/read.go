@@ -112,17 +112,18 @@ func (s *Store) newest(ctx context.Context, teams []string, question memory.Ques
 // the latest change, or else the latest discovery. A session with none of them is not a session here. It looks at each
 // teammate's latest 10,000 notes, so a longer session can hide older ones and its own early decision.
 func (s *Store) Recent(ctx context.Context, teams []string, readerID, projectKey string) ([]memory.Note, error) {
+	// The ids come first, as an index has them. With the sessions in the same step Postgres reads the whole table.
 	rows, _ := s.pool.Query(ctx, `
 		SELECT `+noteColumns+` FROM feed($3) AS feed WHERE id IN (
 			SELECT best.id FROM (SELECT DISTINCT user_id FROM share WHERE team_id = ANY ($3)) m CROSS JOIN LATERAL (
 				SELECT id FROM (
 					SELECT DISTINCT ON (session) id, max(created_at) OVER (PARTITION BY session) AS latest
 					FROM (
-						SELECT id, memory_session_id, type, created_at FROM feed($3) AS feed
+						SELECT id FROM feed($3) AS feed
 						WHERE project_key = $1 AND user_id = m.user_id
 							AND type IN ('decision', 'feature', 'bugfix', 'refactor', 'change', 'discovery')
 						ORDER BY created_at DESC, id DESC LIMIT 10000) newest
-					CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
+					JOIN observation USING (id) CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
 					ORDER BY session, CASE type WHEN 'decision' THEN 1 WHEN 'discovery' THEN 3 ELSE 2 END, created_at DESC, id DESC) shown
 				ORDER BY latest DESC, id DESC LIMIT 6) best
 			WHERE m.user_id <> $2)

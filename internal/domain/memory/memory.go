@@ -137,3 +137,12 @@ func ProjectKey(name string) string {
 	project, _, _ := strings.Cut(name, "/")
 	return strings.ToLower(strings.TrimSpace(project))
 }
+
+// CleanFiles normalizes paths and removes duplicates.
+func CleanFiles(files []string) []string {
+	for i, file := range files {
+		files[i] = strings.ReplaceAll(file, `\`, "/")
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
+}

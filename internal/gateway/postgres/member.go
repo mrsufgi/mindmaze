@@ -109,6 +109,12 @@ func (s *Store) CheckInvite(ctx context.Context, invite string) error {
 // Join uses up an invite and gives its member the token to sign in with.
 func (s *Store) Join(ctx context.Context, invite, token string) (memberID string, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if lookupErr := tx.QueryRow(ctx, `SELECT user_id FROM invite WHERE token_sha256 = $1 AND used_at IS NULL AND expires_at > now()`, hashed(invite)).Scan(&memberID); lookupErr != nil {
+			return lookupErr
+		}
+		if lockErr := lockMember(ctx, tx, memberID); lockErr != nil {
+			return lockErr
+		}
 		err = tx.QueryRow(ctx, `
 			UPDATE invite SET used_at = now()
 			WHERE token_sha256 = $1 AND used_at IS NULL AND expires_at > now() RETURNING user_id`,
@@ -151,7 +157,7 @@ func (s *Store) leave(ctx context.Context, memberID, team string, keepNotes bool
 		if err := lockMember(ctx, tx, memberID); err != nil {
 			return err
 		}
-		// Join takes the invite first. Lock it before deciding whether the last membership is gone.
+		// Lock unused invites before deciding whether the last membership is gone.
 		if _, err := tx.Exec(ctx, `SELECT FROM invite WHERE user_id = $1 AND used_at IS NULL FOR UPDATE`, memberID); err != nil {
 			return err
 		}
@@ -176,7 +182,7 @@ func (s *Store) leave(ctx context.Context, memberID, team string, keepNotes bool
 		if inviteErr := dropInvites(ctx, tx, memberID); inviteErr != nil {
 			return inviteErr
 		}
-		return deleteNotes(ctx, tx, memberID)
+		return deleteNotes(ctx, tx, memberID, false)
 	})
 	if err != nil {
 		return fmt.Errorf("leaving: %w", err)
@@ -190,7 +196,6 @@ func (s *Store) Revoke(ctx context.Context, memberID string) error {
 		if err := lockMember(ctx, tx, memberID); err != nil {
 			return err
 		}
-		// Join takes the invite before the member row.
 		if err := dropInvites(ctx, tx, memberID); err != nil {
 			return err
 		}

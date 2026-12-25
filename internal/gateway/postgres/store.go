@@ -132,9 +132,13 @@ func lockMember(ctx context.Context, tx pgx.Tx, memberID string) error {
 	return nil
 }
 
-func deleteNotes(ctx context.Context, tx pgx.Tx, memberID string) error {
+func deleteNotes(ctx context.Context, tx pgx.Tx, memberID string, syncedOnly bool) error {
+	observations := `DELETE FROM observation WHERE user_id = $1`
+	if syncedOnly {
+		observations += " AND doc_id NOT LIKE 'sent:%'"
+	}
 	for _, statement := range []string{
-		`DELETE FROM observation WHERE user_id = $1`,
+		observations,
 		`DELETE FROM work_entry WHERE user_id = $1`,
 	} {
 		if _, err := tx.Exec(ctx, statement, memberID); err != nil {

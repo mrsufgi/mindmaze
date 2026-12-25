@@ -12,7 +12,7 @@ stores the notes they upload, shows teammates what the author chose to share, an
 | Search               | Words (BM25 in SQL) and meaning (`pgvector`), merged                                      |
 | Model                | One small embedding model, run on the CPU inside the server. No language model, no GPU    |
 | First client         | claude-mem, unchanged. mindmaze answers the calls its team client already makes           |
-| Other clients        | An adapter per client. The core does not know which client a note came from               |
+| Other clients        | MCP accepts notes from any program                                                       |
 
 Not planned: a separate vector store, a search index of our own, a hosted service.
 
@@ -25,12 +25,12 @@ internal/domain/memory/       notes, people, sharing, how an answer reads. No da
 internal/gateway/postgres/    pgx, schema.sql, search.sql
 internal/gateway/embedding/   text to vector
 internal/delivery/claudemem/  the HTTP calls of the claude-mem client
-internal/delivery/mcp/        reading over MCP and redeeming an invite
+internal/delivery/mcp/        sending and reading over MCP and redeeming an invite
 contract/                     the real claude-mem client against the real server
 ```
 
-Delivery imports domain and gateway, gateway imports domain, domain imports neither. A second client is a second
-package under `delivery/`.
+Delivery imports domain and gateway, gateway imports domain, domain imports neither. Programs can send and read notes
+through MCP.
 
 ## A note
 
@@ -44,6 +44,11 @@ A subtitle, the facts and the files a note read or changed are kept beside it in
 whole rows of notes to score them, and wider rows would slow it. The files it read and the ones it changed are one list,
 as a question about a file wants both. Notes saved before there was this table have no details until their author's
 client uploads them again.
+
+MCP accepts a note with a project and title, and optional sender ID, text, type, files and time.
+The sender ID belongs to the authenticated member. Sent notes have document IDs starting with `sent:`,
+while synced notes start with `observation:`. A new sync epoch clears only synced notes and work entries.
+Sent notes go through the same save, vector and sharing rules. Leaving the last team clears both kinds.
 
 ## Vectors
 
@@ -93,8 +98,8 @@ the list of words an agent searches with.
 The gain of both over words is +7 points on questions (95% interval 0 to +14) and within the noise on agent words.
 Comparing the whole vectors of all notes instead of their bits answers no better.
 
-These times are for notes that are already in memory. With 850,000 notes and 4 GB, the first question on a subject reads
-them from disk and takes 1 to 2 s.
+These times are for notes that are already in memory. With 850,000 notes and 4 GB, the first question after the notes
+have left the memory takes 1 to 2 s.
 
 Naming a member in the question narrows it to their notes. The agent that asks gets better answers when it adds likely
 synonyms to the question.
@@ -165,7 +170,7 @@ share       team, member, project, since           what a member shows a team, a
 3. Done: filters (`file:`, `since:`, `type:`), opening a full note and what happened around it, a better session brief.
 4. Done: teams inside a company.
 5. Done: reading over MCP.
-6. Open: sending notes from another engine.
+6. Done: sending notes from another engine.
 
 ## Rules
 

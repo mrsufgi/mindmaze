@@ -1768,3 +1768,29 @@ func TestFeedInlines(t *testing.T) {
 		equal(t, "file filter", strings.Contains(query, "glaze.go"), strings.Contains(plan, "detail"))
 	}
 }
+
+func TestJoinTakesMemberLock(t *testing.T) {
+	h, ctx := newHub(t), t.Context()
+	if err := h.store.Invite(ctx, memory.Member{ID: "omar", Name: "Omar", Role: "member"}, "second invite"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('omar'))`); err != nil {
+		t.Fatal(err)
+	}
+	changed := make(chan error, 1)
+	go func() { _, joinErr := h.store.Join(ctx, "second invite", "new token"); changed <- joinErr }()
+	h.untilItWaits(tx, changed)
+	if len(changed) != 0 {
+		t.Error("join bypassed member lock")
+	}
+	if err = tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-changed; err != nil {
+		t.Fatal(err)
+	}
+}

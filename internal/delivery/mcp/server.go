@@ -1,13 +1,17 @@
-// Package mcp lets agents read the notes shared with their teams.
+// Package mcp lets agents send notes and read those shared with their teams.
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -23,6 +27,27 @@ type searchInput struct {
 	Limit int    `json:"limit"`
 }
 
+type saveInput struct {
+	ID        string   `json:"id,omitempty"`
+	Project   string   `json:"project"`
+	Title     string   `json:"title"`
+	Narrative string   `json:"narrative,omitempty"`
+	Type      string   `json:"type,omitempty"`
+	Files     []string `json:"files,omitempty"`
+	WrittenAt string   `json:"written_at,omitempty"`
+}
+
+type forgetInput struct {
+	ID string `json:"id"`
+}
+
+const (
+	stringType = "string"
+	objectType = "object"
+	// printable has no control characters. The reply repeats an id on a line of its own.
+	printable = `^[^\x00-\x1f\x7f]+$`
+)
+
 var errInternal = errors.New("internal error")
 
 type delivery struct {
@@ -30,11 +55,11 @@ type delivery struct {
 	log   *zap.Logger
 }
 
-// New serves the read-only MCP endpoint and invite redemption.
+// New serves the MCP endpoint and invite redemption.
 func New(store *postgres.Store, log *zap.Logger) http.Handler {
 	d := delivery{store: store, log: log}
 	server := sdk.NewServer(&sdk.Implementation{Name: "mindmaze", Version: "1"}, &sdk.ServerOptions{
-		// The tools never change. Without this a client keeps a connection open to hear of it.
+		// The list of tools never changes while the server runs.
 		Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}},
 	})
 	sdk.AddTool(server, &sdk.Tool{
@@ -49,12 +74,28 @@ func New(store *postgres.Store, log *zap.Logger) http.Handler {
 			},
 		},
 	}, d.search)
+	sdk.AddTool(server, &sdk.Tool{
+		Name:        "team_save",
+		Description: "Send a note with a project and title, optional narrative, type (default note), files (paths) and written_at (RFC 3339, default now). Share the project before teammates can read it. Supply your own id to replace the note on subsequent calls; it keeps its original time. Without an id one is generated.",
+		Annotations: &sdk.ToolAnnotations{},
+		InputSchema: &jsonschema.Schema{
+			Type: objectType, Required: []string{"project", "title"}, AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+			Properties: map[string]*jsonschema.Schema{
+				"project": {Type: stringType, MaxLength: new(200), Pattern: printable}, "title": {Type: stringType, MinLength: new(1)},
+				"id": {Type: stringType, MaxLength: new(200), Pattern: printable}, "narrative": {Type: stringType}, "type": {Type: stringType, MaxLength: new(100)},
+				"files": {Type: "array", Items: &jsonschema.Schema{Type: stringType}}, "written_at": {Type: stringType, Format: "date-time"},
+			}}}, d.save)
+	sdk.AddTool(server, &sdk.Tool{
+		Name: "team_forget", Description: "Delete your own sent note by the id you supplied to team_save or received from it.",
+		Annotations: &sdk.ToolAnnotations{DestructiveHint: new(true)},
+		InputSchema: &jsonschema.Schema{Type: objectType, Required: []string{"id"}, AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+			Properties: map[string]*jsonschema.Schema{"id": {Type: stringType, MaxLength: new(200), Pattern: printable}}},
+	}, d.forget)
 	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, &sdk.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true,
 		// The reverse proxy passes the public Host. Each request must carry a secret bearer token.
-		DisableLocalhostProtection: true,
-		MaxRequestBodyBytes:        1 << 20,
-		// A search stops when whoever asked is gone.
+		DisableLocalhostProtection:   true,
+		MaxRequestBodyBytes:          1 << 20,
 		PropagateRequestCancellation: true,
 	})
 	verify := auth.RequireBearerToken(d.verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})
@@ -126,4 +167,54 @@ func (d delivery) join(w http.ResponseWriter, r *http.Request) {
 	if err = json.MarshalWrite(w, map[string]string{"token": token, "user_id": memberID}); err != nil {
 		d.log.Warn("answer_not_sent", zap.String("path", "/api/join"), zap.String("error", postgres.ErrorCode(err)))
 	}
+}
+
+func (d delivery) save(ctx context.Context, req *sdk.CallToolRequest, in saveInput) (*sdk.CallToolResult, any, error) {
+	for _, value := range []*string{&in.Title, &in.Narrative, &in.Type} {
+		*value = strings.ReplaceAll(*value, "\x00", "")
+	}
+	if key := memory.ProjectKey(in.Project); key == "" || key == memory.AllProjects {
+		return nil, nil, errors.New("invalid project")
+	}
+	if strings.TrimSpace(in.Title) == "" {
+		return nil, nil, errors.New("title required")
+	}
+	written := time.Now()
+	if in.WrittenAt != "" {
+		var err error
+		written, err = time.Parse(time.RFC3339, in.WrittenAt)
+		if err != nil {
+			return nil, nil, errors.New("invalid written_at")
+		}
+	}
+	id := cmp.Or(in.ID, rand.Text())
+	for i, file := range in.Files {
+		in.Files[i] = strings.ReplaceAll(file, "\x00", "")
+	}
+	note := memory.Draft{
+		DocID: id, Project: in.Project, Title: in.Title, Narrative: in.Narrative, Type: cmp.Or(in.Type, "note"),
+		Files: memory.CleanFiles(in.Files), WrittenAt: written, Words: memory.SearchWords(in.Title, in.Narrative),
+	}
+	teams, err := d.store.SaveSent(ctx, req.Extra.TokenInfo.UserID, note)
+	if err != nil {
+		d.log.Error("error", zap.String("path", "/api/mcp"), zap.String("error", postgres.ErrorCode(err)))
+		return nil, nil, errInternal
+	}
+	message := "Nobody can read this note because it is not shared."
+	if len(teams) > 0 {
+		message = "Shared with " + strings.Join(teams, ", ")
+	}
+	return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: fmt.Sprintf("id: %s\n%s", id, message)}}}, nil, nil
+}
+
+func (d delivery) forget(ctx context.Context, req *sdk.CallToolRequest, in forgetInput) (*sdk.CallToolResult, any, error) {
+	err := d.store.ForgetSent(ctx, req.Extra.TokenInfo.UserID, in.ID)
+	if errors.Is(err, memory.ErrNotFound) {
+		return nil, nil, errors.New("no such note")
+	}
+	if err != nil {
+		d.log.Error("error", zap.String("path", "/api/mcp"), zap.String("error", postgres.ErrorCode(err)))
+		return nil, nil, errInternal
+	}
+	return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "Forgotten."}}}, nil, nil
 }
