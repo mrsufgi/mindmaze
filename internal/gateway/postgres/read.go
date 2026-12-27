@@ -88,18 +88,30 @@ func (s *Store) members(ctx context.Context, teams []string) ([]memory.Member, e
 	return members, nil
 }
 
-// newest lists the latest notes of each member a question names, or of everyone when it only has filters. They take
-// turns, so that everyone is in the answer.
+// newest lists the latest sessions of each member a question names, or of everyone when it only has filters.
+// People take turns, and each person's sessions take turns too.
 func (s *Store) newest(ctx context.Context, teams []string, question memory.Question, limit int) ([]memory.Note, error) {
-	// An index has all that picks the notes. Reading their text at once would read the whole table for a rare type.
+	// The index picks the latest matching ids. The lateral lookup keeps the session read to those ids.
 	rows, _ := s.searches.Query(ctx, `
-		SELECT `+noteColumns+` FROM (
-			SELECT id, row_number() OVER (PARTITION BY m.user_id ORDER BY created_at DESC, id DESC) AS turn
-			FROM (SELECT DISTINCT user_id FROM share WHERE team_id = ANY ($6)) m CROSS JOIN LATERAL (
-				SELECT id, created_at FROM feed($6, $3, $4, $5) f WHERE f.user_id = m.user_id
-				ORDER BY created_at DESC, id DESC LIMIT $2) f
-			WHERE m.user_id = ANY ($1) OR cardinality($1) = 0 AND num_nonnulls($3, $4, $5) > 0) f JOIN feed($6) AS feed USING (id)
-		ORDER BY turn, created_at DESC, feed.id DESC LIMIT $2`,
+		WITH picked AS (
+			SELECT id, turn, latest, latest_id FROM (
+				SELECT id, latest, latest_id, row_number() OVER (PARTITION BY m.user_id ORDER BY nth, latest DESC, latest_id DESC) AS turn
+				FROM (SELECT DISTINCT user_id FROM share WHERE team_id = ANY ($6)) m CROSS JOIN LATERAL (
+					SELECT id, row_number() OVER (PARTITION BY session ORDER BY
+						CASE WHEN type IN ('decision', 'correction') THEN 1
+							WHEN type IN ('feature', 'bugfix', 'refactor', 'change') THEN 2
+							WHEN type = 'discovery' THEN 3 ELSE 4 END, created_at DESC, id DESC) AS nth,
+						first_value(created_at) OVER recent AS latest, first_value(id) OVER recent AS latest_id
+					FROM (
+						SELECT id FROM feed($6, $3, $4, $5) f WHERE f.user_id = m.user_id
+						ORDER BY created_at DESC, id DESC LIMIT 10000) newest
+					CROSS JOIN LATERAL (SELECT memory_session_id, type, created_at FROM observation WHERE id = newest.id OFFSET 0) o
+					CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
+					WINDOW recent AS (PARTITION BY session ORDER BY created_at DESC, id DESC)) f
+				WHERE m.user_id = ANY ($1) OR cardinality($1) = 0 AND num_nonnulls($3, $4, $5) > 0) f
+			ORDER BY turn, latest DESC, latest_id DESC LIMIT $2)
+		SELECT `+noteColumns+` FROM picked JOIN feed($6) AS feed USING (id)
+		ORDER BY turn, latest DESC, latest_id DESC`,
 		question.NamedIDs(), limit, zeronull.Timestamptz(question.Since), question.Types, question.Files, teams)
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
@@ -108,11 +120,11 @@ func (s *Store) newest(ctx context.Context, teams []string, question memory.Ques
 	return notes, nil
 }
 
-// Recent lists one note for each of the 6 latest sessions every teammate had in a project: the latest decision, or else
-// the latest change, or else the latest discovery. A session with none of them is not a session here. It looks at each
-// teammate's latest 10,000 notes, so a longer session can hide older ones and its own early decision.
+// Recent lists one note for each of the 6 latest sessions every teammate had in a project: the latest decision or
+// correction, or else the latest change, or else the latest discovery. A session with none of them is not a session here.
+// It looks at each teammate's latest 10,000 notes, so a longer session can hide older ones and its own early decision.
 func (s *Store) Recent(ctx context.Context, teams []string, readerID, projectKey string) ([]memory.Note, error) {
-	// The ids come first, as an index has them. With the sessions in the same step Postgres reads the whole table.
+	// The index picks the ids first. A lateral lookup reads the sessions of those notes by id.
 	rows, _ := s.pool.Query(ctx, `
 		SELECT `+noteColumns+` FROM feed($3) AS feed WHERE id IN (
 			SELECT best.id FROM (SELECT DISTINCT user_id FROM share WHERE team_id = ANY ($3)) m CROSS JOIN LATERAL (
@@ -121,10 +133,11 @@ func (s *Store) Recent(ctx context.Context, teams []string, readerID, projectKey
 					FROM (
 						SELECT id FROM feed($3) AS feed
 						WHERE project_key = $1 AND user_id = m.user_id
-							AND type IN ('decision', 'feature', 'bugfix', 'refactor', 'change', 'discovery')
+							AND type IN ('decision', 'correction', 'feature', 'bugfix', 'refactor', 'change', 'discovery')
 						ORDER BY created_at DESC, id DESC LIMIT 10000) newest
-					JOIN observation USING (id) CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
-					ORDER BY session, CASE type WHEN 'decision' THEN 1 WHEN 'discovery' THEN 3 ELSE 2 END, created_at DESC, id DESC) shown
+					CROSS JOIN LATERAL (SELECT memory_session_id, type, created_at FROM observation WHERE id = newest.id OFFSET 0) o
+					CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
+					ORDER BY session, CASE WHEN type IN ('decision', 'correction') THEN 1 WHEN type = 'discovery' THEN 3 ELSE 2 END, created_at DESC, id DESC) shown
 				ORDER BY latest DESC, id DESC LIMIT 6) best
 			WHERE m.user_id <> $2)
 		ORDER BY created_at DESC, feed.id DESC`,

@@ -36,9 +36,10 @@ through MCP.
 
 A note has an author, a project, a type, a title, a text, a time, and the session it was written in. It is private
 until its author shares the project. Every read goes through the function `feed(teams)`, which holds notes shared with those teams since the share
-began. The function leaves out the types `frustration`, `emotional_signal` and `sensitive`, which claude-mem gives to
-notes about how a person felt or with something sensitive in them. Those stay
-with their author, also in a shared project and when the model that wrote the type put more around its name.
+began. The function leaves out the types `frustration`, `emotional_signal` and `sensitive`, which stay
+with their author, also in a shared project and when the model that wrote the type put more around its name. The first
+two are about a person's mood, and an answer names the person. The third is what claude-mem marks as not to be passed on.
+Other notes about a conversation, such as `overconfidence` and `correction`, are shared.
 
 A subtitle, the facts and the files a note read or changed are kept beside it in the table `detail`: a search reads
 whole rows of notes to score them, and wider rows would slow it. The files it read and the ones it changed are one list,
@@ -71,7 +72,15 @@ Sent notes go through the same save, vector and sharing rules. Leaving the last 
 2. By meaning: one bit per number picks each person's 1,000 visible notes nearest to the question, the whole vectors
    put them in order. A note below a fixed nearness is left out, so a question nobody wrote about finds nothing.
 3. The places in the two lists are added up, so their scores need not be comparable.
-4. The answer is grouped by person. Everyone with a good note is in it, and it names who has none.
+4. Everyone's first good note comes first. Other decisions and bugfixes weigh 1.2 times as much in the final ranking.
+   The answer is grouped by person, and names who has no good note.
+
+Without a topic, each person's latest 10,000 matching notes are listed by session. The latest session comes first,
+and the sessions take turns until the answer is full. Within a session, decisions and corrections come first,
+then features, bugfixes, refactors and changes, then discoveries, then other types, latest first among equals.
+A note without a session takes a turn of its own. People take turns as well. A busy session can write many notes
+in a few minutes. For four people on real notes, the latest 10 notes came from 1 to 5 sessions and held 0 to 2 decisions
+or corrections. Taking turns among sessions gave 10 notes from 10 sessions, with 8 or 9 decisions or corrections.
 
 A question can hold filters: `file:`, `since:` and `type:`. The function `feed` in `schema.sql` takes these filters, so the search and the list of the latest notes cannot disagree about them. They apply before
 each person's 1,000 notes are picked, or a rare note would never be among them. `file:` matches the end of a path at a
@@ -98,6 +107,11 @@ the list of words an agent searches with.
 The gain of both over words is +7 points on questions (95% interval 0 to +14) and within the noise on agent words.
 Comparing the whole vectors of all notes instead of their bits answers no better.
 
+On 330 questions that agents really asked, the first ten notes held 42.8% of the notes they then opened with the
+weight for decisions and bugfixes, up from 41.0% (95% interval of the gain +0.3 to +3.4 points).
+Showing only one note per session in a search covered more sessions (86% instead of 73%, on 110 questions) and fewer
+of the opened notes (30% instead of 38%), so the search keeps multiple notes per session.
+
 These times are for notes that are already in memory. With 850,000 notes and 4 GB, the first question after the notes
 have left the memory takes 1 to 2 s.
 
@@ -123,8 +137,8 @@ Opening a note takes 5 ms, and 45 ms in a session of tens of thousands of notes.
 
 ## The session brief
 
-A session starts with one line for each of the 6 latest sessions every teammate had in the project: its latest decision,
-or else its latest change, or else its latest discovery. When the lines do not fit, the oldest one of whoever has the
+A session starts with one line for each of the 6 latest sessions every teammate had in the project: its latest decision
+or correction, or else its latest change, or else its latest discovery. When the lines do not fit, the oldest one of whoever has the
 most goes first, so a busy person does not push the others out. It looks at each teammate's latest 10,000 notes in the
 project, which takes 75 ms. A session longer than that can hide older ones and its own early decision.
 

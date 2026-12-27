@@ -819,7 +819,7 @@ func TestTheBriefHasTheBestNoteOfEachSession(t *testing.T) {
 		bodies = append(bodies, strings.Replace(note(id, title, `,"type":"`+noteType+`","memory_session_id":"`+session+`"`), now, at, 1))
 	}
 	write("other", "decision", "An older decision")
-	write("other", "decision", "Decided")
+	write("other", "correction", "Decided")
 	write("other", "feature", "Built after it")
 	write("other", "discovery", "Found after it")
 	write("forgotten", "decision", "Of the seventh session")
@@ -851,6 +851,73 @@ func TestTheBriefHasTheBestNoteOfEachSession(t *testing.T) {
 		titles = append(titles, shown[1]+": "+shown[2])
 	}
 	equal(t, "brief", []string{"Dana: A fix", "Dana: A change", "Dana: A feature", "Dana: Second", "Dana: Tidied", "Dana: Decided"}, titles)
+}
+
+func TestTheLatestNotesTakeTurnsBySession(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", []string{"webapp"})
+	h.share("omar", nil)
+	h.push("dana", "1", 0,
+		note("a", "Older session", `,"memory_session_id":"older","type":"discovery"`),
+		note("b", "Decided", `,"memory_session_id":"newer","type":"decision"`),
+		note("c", "Changed", `,"memory_session_id":"newer","type":"change"`),
+		note("d", "Found", `,"memory_session_id":"newer","type":"discovery"`),
+		note("e", "Corrected", `,"memory_session_id":"newer","type":"correction"`),
+		note("f", "Alone", `,"type":"feature"`),
+		note("g", "Other type", `,"memory_session_id":"newer","type":"overconfidence"`),
+		note("h", "Private", `,"type":"frustration"`),
+		strings.Replace(note("i", "Unshared", `,"type":"decision"`), "webapp", "home", 1))
+	equal(t, "sessions", []string{"Corrected", "Alone", "Older session", "Decided", "Changed"}, h.ask("Dana"))
+	equal(t, "filter", []string{"Found", "Older session"}, h.ask("Dana type:discovery"))
+	h.push("omar", "1", 0,
+		note("a", "Omar older", `,"memory_session_id":"older"`),
+		note("b", "Omar newer", `,"memory_session_id":"newer"`))
+	equal(t, "people take turns", []string{"Omar newer", "Corrected", "Omar older", "Alone", "Older session"}, h.ask("Dana Omar"))
+	var answer found
+	if err := json.Unmarshal([]byte(h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": "Dana", "limit": 10})), &answer); err != nil {
+		t.Fatal(err)
+	}
+	titles := make([]string, 0, len(answer.Results))
+	for _, result := range answer.Results {
+		titles = append(titles, result.Title)
+	}
+	equal(t, "all matching notes", []string{"Corrected", "Alone", "Older session", "Decided", "Changed", "Found", "Other type"}, titles)
+	h.push("dana", "1", 9, note("j", "Found later", `,"memory_session_id":"newer","type":"discovery"`))
+	if err := json.Unmarshal([]byte(h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": "Dana Omar", "limit": 1})), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if len(answer.Results) != 1 || answer.Results[0].Title != "Corrected" {
+		t.Errorf("the latest session speaks first: %+v", answer.Results)
+	}
+}
+
+func TestDecisionsAndFixesRiseInSearch(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	h.share("omar", nil)
+	// Equal scores give the later id the better place.
+	bodies := make([]string, 0, 30)
+	for i := range 30 {
+		kind := "discovery"
+		switch i {
+		case 0, 12, 25:
+			kind = "decision"
+		case 24:
+			kind = "bugfix"
+		}
+		bodies = append(bodies, note(strconv.Itoa(i), fmt.Sprintf("Kiln %d", i), `,"type":"`+kind+`"`))
+	}
+	h.push("dana", "1", 0, bodies...)
+	h.push("omar", "1", 0, note("a", "Kiln Omar", `,"type":"discovery"`))
+	equal(t, "weighted search", []string{"Kiln Omar", "Kiln 29", "Kiln 25", "Kiln 24", "Kiln 28"}, h.ask("kiln"))
+	h.push("dana", "1", 30, note("29", "Kiln 29", `,"type":"decision"`))
+	var answer found
+	if err := json.Unmarshal([]byte(h.must(http.MethodPost, "/api/teambrain/search", "omar", map[string]any{"query": "kiln", "limit": 1})), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if len(answer.Results) != 1 || answer.Results[0].Title != "Kiln Omar" {
+		t.Errorf("the first good note keeps its place: %+v", answer.Results)
+	}
 }
 
 func TestNotesOfOneMomentComeLastWrittenFirst(t *testing.T) {

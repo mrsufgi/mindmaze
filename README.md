@@ -117,8 +117,8 @@ An agent asks with the client's tool `team_search`. A question is plain words, a
 | `note:123`, or only `#123`                | The whole note, its files, and what its session wrote around it      |
 
 They combine: `Dana type:decision since:2w cache`. Of several people, files or types one is enough. Without other words
-the answer is the latest notes that match. The answer says how the filters were read. A word that only looks like a
-filter, such as a URL, is searched for like any other.
+the answer takes turns among each person's latest sessions that match, with the most important notes of each first.
+The answer says how the filters were read. A word that only looks like a filter, such as a URL, is searched for like any other.
 
 ## Test it
 

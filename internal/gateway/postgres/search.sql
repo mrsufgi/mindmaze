@@ -102,10 +102,12 @@ WITH kept AS MATERIALIZED (
   FROM by_words w FULL JOIN by_meaning m USING (id, user_id)
 ), picked AS (
   -- An engineer with a note that is near in meaning, or scores at least half of the top one, is in the answer.
-  SELECT id, row_number() OVER (ORDER BY nth = 1 AND good DESC, score DESC, id DESC) AS place
+  SELECT id, nth = 1 AND good AS first_good, row_number() OVER (ORDER BY nth = 1 AND good DESC, score DESC, id DESC) AS place
   FROM (SELECT *, row_number() OVER (PARTITION BY user_id ORDER BY good DESC, score DESC, id DESC) AS nth FROM merged) m
-  ORDER BY place LIMIT $3
+  ORDER BY place LIMIT $3 + 22
 )
 SELECT f.id::text, user_id, display_name, project, type, title, narrative, created_at
 FROM picked JOIN feed($8) f USING (id)
-ORDER BY place
+-- Agents open decisions and bugfixes more often than their share of the answers.
+ORDER BY first_good DESC, (60 + place) / CASE WHEN NOT first_good AND type IN ('decision', 'bugfix') THEN 1.2 ELSE 1.0 END, place
+LIMIT $3
