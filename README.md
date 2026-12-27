@@ -118,6 +118,7 @@ An agent asks with the client's tool `team_search`. A question is plain words, a
 
 They combine: `Dana type:decision since:2w cache`. Of several people, files or types one is enough. Without other words
 the answer takes turns among each person's latest sessions that match, with the most important notes of each first.
+Words such as "working", "recently" and "status" name no topic by themselves.
 The answer says how the filters were read. A word that only looks like a filter, such as a URL, is searched for like any other.
 
 ## Test it

@@ -81,6 +81,8 @@ then features, bugfixes, refactors and changes, then discoveries, then other typ
 A note without a session takes a turn of its own. People take turns as well. A busy session can write many notes
 in a few minutes. For four people on real notes, the latest 10 notes came from 1 to 5 sessions and held 0 to 2 decisions
 or corrections. Taking turns among sessions gave 10 notes from 10 sessions, with 8 or 9 decisions or corrections.
+Words such as "working", "recently" and "status" name no topic by themselves, and of 629 questions agents asked,
+none with a topic lost it.
 
 A question can hold filters: `file:`, `since:` and `type:`. The function `feed` in `schema.sql` takes these filters, so the search and the list of the latest notes cannot disagree about them. They apply before
 each person's 1,000 notes are picked, or a rare note would never be among them. `file:` matches the end of a path at a

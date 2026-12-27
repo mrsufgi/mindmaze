@@ -891,6 +891,18 @@ func TestTheLatestNotesTakeTurnsBySession(t *testing.T) {
 	}
 }
 
+func TestGeneralQuestionsListTheLatestSessions(t *testing.T) {
+	h := newHub(t)
+	h.share("dana", nil)
+	h.share("omar", nil)
+	h.push("dana", "1", 0, note("a", "Recent kiln work", `,"type":"decision"`), note("b", "Mixed clay", `,"type":"change"`))
+	h.push("omar", "1", 0, note("a", "Progress report", `,"type":"change"`))
+	equal(t, "Dana working", h.ask("Dana"), h.ask("what is Dana working on"))
+	equal(t, "everyone working", h.ask("since:2020-01-01"), h.ask("what is everyone working on"))
+	equal(t, "a general word beside a topic", []string{"Progress report"}, h.ask("progress on the plaster"))
+	equal(t, "a question without words", []string{}, h.ask("?!"))
+}
+
 func TestDecisionsAndFixesRiseInSearch(t *testing.T) {
 	h := newHub(t)
 	h.share("dana", nil)

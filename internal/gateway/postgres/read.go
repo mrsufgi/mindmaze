@@ -41,7 +41,7 @@ func (s *Store) Ask(ctx context.Context, teams []string, text string, limit int)
 		return s.whole(ctx, teams, question.NoteID)
 	}
 	var hasWords bool
-	if err = s.pool.QueryRow(ctx, `SELECT numnode(plainto_tsquery('english', $1)) > 0`, question.Topic).
+	if err = s.pool.QueryRow(ctx, `SELECT numnode(plainto_tsquery('english', $1)) > 0`, question.SpecificTopic()).
 		Scan(&hasWords); err != nil {
 		return memory.Answer{}, fmt.Errorf("reading the question: %w", err)
 	}
@@ -88,7 +88,7 @@ func (s *Store) members(ctx context.Context, teams []string) ([]memory.Member, e
 	return members, nil
 }
 
-// newest lists the latest sessions of each member a question names, or of everyone when it only has filters.
+// newest lists the latest sessions of each member a question names, or of everyone when it has filters or words and names nobody.
 // People take turns, and each person's sessions take turns too.
 func (s *Store) newest(ctx context.Context, teams []string, question memory.Question, limit int) ([]memory.Note, error) {
 	// The index picks the latest matching ids. The lateral lookup keeps the session read to those ids.
@@ -108,11 +108,11 @@ func (s *Store) newest(ctx context.Context, teams []string, question memory.Ques
 					CROSS JOIN LATERAL (SELECT memory_session_id, type, created_at FROM observation WHERE id = newest.id OFFSET 0) o
 					CROSS JOIN LATERAL (SELECT COALESCE(memory_session_id, id::text) AS session) s
 					WINDOW recent AS (PARTITION BY session ORDER BY created_at DESC, id DESC)) f
-				WHERE m.user_id = ANY ($1) OR cardinality($1) = 0 AND num_nonnulls($3, $4, $5) > 0) f
+				WHERE m.user_id = ANY ($1) OR cardinality($1) = 0 AND (num_nonnulls($3, $4, $5) > 0 OR $7)) f
 			ORDER BY turn, latest DESC, latest_id DESC LIMIT $2)
 		SELECT `+noteColumns+` FROM picked JOIN feed($6) AS feed USING (id)
 		ORDER BY turn, latest DESC, latest_id DESC`,
-		question.NamedIDs(), limit, zeronull.Timestamptz(question.Since), question.Types, question.Files, teams)
+		question.NamedIDs(), limit, zeronull.Timestamptz(question.Since), question.Types, question.Files, teams, question.Topic != "")
 	notes, err := pgx.CollectRows(rows, toNote)
 	if err != nil {
 		return nil, fmt.Errorf("listing the newest notes: %w", err)

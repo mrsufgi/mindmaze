@@ -59,6 +59,23 @@ func ParseQuestion(text string, members []Member, now time.Time) Question {
 	return question
 }
 
+// generalWords name no topic by themselves: "what is Dana working on" asks for the latest work.
+var generalWords = map[string]bool{
+	"work": true, "works": true, "working": true, "latest": true, "recent": true, "recently": true,
+	"lately": true, "new": true, "now": true, "current": true, "currently": true, "today": true,
+	"week": true, "update": true, "updates": true, "status": true, "progress": true, "changed": true,
+	"happened": true, "everyone": true, "team": true, "thinking": true,
+}
+
+// SpecificTopic is the topic without general words. A path such as team/status is not one of them.
+func (q Question) SpecificTopic() string {
+	parts := slices.DeleteFunc(strings.Fields(q.Topic), func(part string) bool {
+		words := wordsIn(part)
+		return len(words) == 1 && generalWords[words[0]]
+	})
+	return strings.Join(parts, " ")
+}
+
 var (
 	age         = regexp.MustCompile(`^([1-9]\d{0,3})([hdw])$`)
 	hours       = map[string]int{"h": 1, "d": 24, "w": 7 * 24}

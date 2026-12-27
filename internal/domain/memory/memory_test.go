@@ -99,6 +99,21 @@ func TestAQuestionLosesTheNamesAndKeepsPathsWhole(t *testing.T) {
 	}
 }
 
+func TestGeneralWordsNameNoTopic(t *testing.T) {
+	for text, want := range map[string]string{
+		"what is Dana working on": "what is on",
+		"recent work on the kiln": "on the kiln",
+		"status-page":             "status-page",
+		"src/new.go":              "src/new.go",
+		"changed in team/status":  "in team/status",
+	} {
+		question := memory.ParseQuestion(text, team, noon)
+		if got := question.SpecificTopic(); got != want {
+			t.Errorf("%q is about %q, want %q", text, got, want)
+		}
+	}
+}
+
 func TestAQuestionCanHoldFilters(t *testing.T) {
 	type filters struct {
 		Topic string
