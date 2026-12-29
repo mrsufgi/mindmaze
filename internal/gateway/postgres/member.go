@@ -20,12 +20,20 @@ func hashed(token string) string {
 
 // Authenticate returns the member a token belongs to. When supplied, memberID must match.
 func (s *Store) Authenticate(ctx context.Context, memberID, token string) (memory.Member, error) {
+	return s.member(ctx, `token_sha256 = $1 AND ($2 = '' OR user_id = $2)`, hashed(token), memberID)
+}
+
+// MemberByLogin returns the member who signs in to the proxy under this name.
+func (s *Store) MemberByLogin(ctx context.Context, login string) (memory.Member, error) {
+	return s.member(ctx, `login = lower($1)`, login)
+}
+
+func (s *Store) member(ctx context.Context, condition string, args ...any) (memory.Member, error) {
 	var member memory.Member
 	err := s.pool.QueryRow(ctx, `
 		SELECT user_id, display_name, role, COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) ORDER BY t.created_at, t.id)
 		FROM membership ms JOIN team t ON t.id = ms.team_id WHERE ms.user_id = member.user_id), '[]')
-		FROM member WHERE token_sha256 = $1 AND ($2 = '' OR user_id = $2)`,
-		hashed(token), memberID).Scan(&member.ID, &member.Name, &member.Role, &member.Teams)
+		FROM member WHERE `+condition, args...).Scan(&member.ID, &member.Name, &member.Role, &member.Teams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return memory.Member{}, memory.ErrUnauthorized
 	}
@@ -33,6 +41,18 @@ func (s *Store) Authenticate(ctx context.Context, memberID, token string) (memor
 		return memory.Member{}, fmt.Errorf("reading the member: %w", err)
 	}
 	return member, nil
+}
+
+// SetLogin records the name a member signs in to the proxy with. An empty one takes it away.
+func (s *Store) SetLogin(ctx context.Context, memberID, login string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE member SET login = NULLIF(lower($2), '') WHERE user_id = $1`, memberID, login)
+	if err != nil {
+		return fmt.Errorf("saving the login of %s: %w", memberID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("saving the login of %s: %w", memberID, memory.ErrNotFound)
+	}
+	return nil
 }
 
 // TeamStatus holds a member's sharing choices and the team's seats.

@@ -21,6 +21,7 @@ The image is for x86-64. On another processor, empty `MODEL_DIR` to search by wo
 | `DATABASE_URL`                   | The database. mindmaze creates its tables when it starts             |
 | `PUBLIC_URL`                     | The address clients use                                              |
 | `CMEM_INTERNAL_PROJECTOR_SECRET` | The same long random text as in the sync service                     |
+| `LOGIN_HEADER`                   | Where your proxy puts who is signed in, for links to pictures        |
 | `TEAM_NAME`                      | The company's name, read when the database is new. Default `Team`    |
 | `MODEL_DIR`                      | The embedding model's files. Set in the image. Unset: words only     |
 | `HOST`, `PORT`, `LOG_LEVEL`      | Default `127.0.0.1`, `8787`, `info`                                  |
@@ -36,12 +37,25 @@ mindmaze add pottery dana omar    # puts people who were invited in the team pot
 mindmaze open dana pottery        # the same as open, with pottery
 mindmaze remove pottery dana      # takes dana out of pottery and keeps the notes. The last team ends with revoke
 mindmaze revoke dana              # ends the access and hides the notes
+mindmaze login dana dana@corp.com # the name dana signs in to your proxy with
 ```
 
 A person joins with `CMEM_PRO_ORIGIN=<PUBLIC_URL> npx claude-mem teambrain join <link>` and chooses which projects to
 share with each team. An invite leads into the company. Use `teambrain share --team <id>` to share with another team.
 An agent searches all of its teams, and boards and memories can name one team. Nothing is shared before the author
 chooses. Notes of the types `frustration`, `emotional_signal` and `sensitive` are never shown to others.
+
+## Pictures
+
+claude-mem uploads the screenshots and pictures a session looked at. A person's other devices show them, and `note:123`
+gives teammates a link to each. A link holds no secret, so opening it needs one of two things:
+
+- **A proxy that signs people in**, such as Tailscale Serve. Set `LOGIN_HEADER` to the header it puts the name in
+  (`Tailscale-User-Login`) and give each person theirs with `mindmaze login`. Whoever can send this header can read as
+  anyone: the proxy must remove it from what comes in, and nothing else may reach mindmaze.
+- **A member's token**: `curl -H "Authorization: Bearer <token>" <link>`.
+
+Pictures of more than 256 KB stay on their author's machine.
 
 ## Connect another agent over MCP
 
@@ -114,7 +128,7 @@ An agent asks with the client's tool `team_search`. A question is plain words, a
 | `since:24h`, `since:7d`, `since:2w`       | Notes written since then                                             |
 | `since:2026-12-01`                        | Notes written since midnight UTC of that day                         |
 | `type:decision`                           | Notes of that type                                                   |
-| `note:123`, or only `#123`                | The whole note, its files, and what its session wrote around it      |
+| `note:123`, or only `#123`                | The whole note, its files and pictures, and its session around it    |
 
 They combine: `Dana type:decision since:2w cache`. Of several people, files or types one is enough. Without other words
 the answer takes turns among each person's latest sessions that match, with the most important notes of each first.

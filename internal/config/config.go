@@ -18,7 +18,9 @@ type Config struct {
 	PublicURL string `mapstructure:"public_url"`
 	// ProjectorSecret is shared with the claude-mem sync service, which sends it with every page of notes.
 	ProjectorSecret string `mapstructure:"cmem_internal_projector_secret"`
-	TeamName        string `mapstructure:"team_name"`
+	// LoginHeader is where the reverse proxy puts who is signed in to it. Without it links to pictures need a token.
+	LoginHeader string `mapstructure:"login_header"`
+	TeamName    string `mapstructure:"team_name"`
 	// ModelDir holds the files of the embedding model. Without it notes are searched by their words only.
 	ModelDir string `mapstructure:"model_dir"`
 	Host     string `mapstructure:"host"`
@@ -35,7 +37,7 @@ func Load() (*Config, error) {
 	v.SetDefault("port", "8787")
 	v.SetDefault("log_level", "info")
 	for _, key := range []string{
-		"database_url", "public_url", "cmem_internal_projector_secret", "team_name", "model_dir", "host", "port", "log_level",
+		"database_url", "public_url", "cmem_internal_projector_secret", "login_header", "team_name", "model_dir", "host", "port", "log_level",
 	} {
 		if err := v.BindEnv(key); err != nil {
 			return nil, fmt.Errorf("binding %s: %w", key, err)

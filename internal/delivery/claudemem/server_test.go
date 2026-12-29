@@ -53,6 +53,12 @@ func newHub(t *testing.T) *hub {
 
 func newHubWith(t *testing.T, model postgres.Model) *hub {
 	t.Helper()
+	return newHubAt(t, model, loginHeader)
+}
+
+// newHubAt is a hub behind a proxy that names who is signed in to it in the given header.
+func newHubAt(t *testing.T, model postgres.Model, login string) *hub {
+	t.Helper()
 	server := os.Getenv("TEST_DATABASE_URL")
 	if server == "" {
 		if testing.Short() {
@@ -89,7 +95,7 @@ func newHubWith(t *testing.T, model postgres.Model) *hub {
 	}
 	logs := &bytes.Buffer{}
 	log := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(logs), zap.DebugLevel))
-	listener := httptest.NewServer(claudemem.New(store, team, "http://hub.test", secret, log).Handler())
+	listener := httptest.NewServer(claudemem.New(store, team, "http://hub.test", secret, login, log).Handler())
 	t.Cleanup(listener.Close)
 	db, err := pgx.Connect(ctx, address.String())
 	if err != nil {
@@ -130,6 +136,17 @@ func (h *hub) sendWithHeaders(method, path string, header http.Header, body any)
 			h.Fatal(err)
 		}
 	}
+	return h.sendRaw(method, path, header, sent)
+}
+
+func (h *hub) sendBytes(method, path string, header http.Header, sent []byte) (status int, answer string) {
+	h.Helper()
+	status, answer, _ = h.sendRaw(method, path, header, sent)
+	return status, answer
+}
+
+func (h *hub) sendRaw(method, path string, header http.Header, sent []byte) (status int, answer string, headers http.Header) {
+	h.Helper()
 	request, err := http.NewRequestWithContext(h.Context(), method, h.url+path, bytes.NewReader(sent))
 	if err != nil {
 		h.Fatal(err)

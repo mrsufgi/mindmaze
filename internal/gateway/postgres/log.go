@@ -125,10 +125,11 @@ func saveNote(ctx context.Context, tx pgx.Tx, memberID string, note *memory.Draf
 			merged_into_project = EXCLUDED.merged_into_project, type = EXCLUDED.type, title = EXCLUDED.title,
 			narrative = EXCLUDED.narrative, search = EXCLUDED.search
 		RETURNING id)
-		INSERT INTO detail (note_id, subtitle, facts, files) SELECT id, NULLIF($12, ''), $13, $14 FROM saved
-		ON CONFLICT (note_id) DO UPDATE SET subtitle = EXCLUDED.subtitle, facts = EXCLUDED.facts, files = EXCLUDED.files`,
+		INSERT INTO detail (note_id, subtitle, facts, files, pictures) SELECT id, NULLIF($12, ''), $13, $14, $15 FROM saved
+		ON CONFLICT (note_id) DO UPDATE SET subtitle = EXCLUDED.subtitle, facts = EXCLUDED.facts, files = EXCLUDED.files,
+			pictures = EXCLUDED.pictures`,
 		memberID, note.DocID, note.SessionID, note.Project, memory.ProjectKey(note.Project), note.MergedInto,
-		note.Type, note.Title, note.Narrative, note.WrittenAt, note.Words, note.Subtitle, note.Facts, note.Files)
+		note.Type, note.Title, note.Narrative, note.WrittenAt, note.Words, note.Subtitle, note.Facts, note.Files, note.Pictures)
 	return err
 }
 

@@ -51,13 +51,14 @@ const (
 var errInternal = errors.New("internal error")
 
 type delivery struct {
-	store *postgres.Store
-	log   *zap.Logger
+	store     *postgres.Store
+	publicURL string
+	log       *zap.Logger
 }
 
 // New serves the MCP endpoint and invite redemption.
-func New(store *postgres.Store, log *zap.Logger) http.Handler {
-	d := delivery{store: store, log: log}
+func New(store *postgres.Store, publicURL string, log *zap.Logger) http.Handler {
+	d := delivery{store: store, publicURL: publicURL, log: log}
 	server := sdk.NewServer(&sdk.Implementation{Name: "mindmaze", Version: "1"}, &sdk.ServerOptions{
 		// The list of tools never changes while the server runs.
 		Capabilities: &sdk.ServerCapabilities{Tools: &sdk.ToolCapabilities{}},
@@ -116,6 +117,7 @@ func (d delivery) search(ctx context.Context, req *sdk.CallToolRequest, in searc
 		d.log.Error("error", zap.String("path", "/api/mcp"), zap.String("error", postgres.ErrorCode(err)))
 		return nil, nil, errInternal
 	}
+	answer.Site = d.publicURL
 	text := answer.Text(8000)
 	if text == "" {
 		text = "Nothing found."

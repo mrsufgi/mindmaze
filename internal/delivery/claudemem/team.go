@@ -93,6 +93,7 @@ func (s *Server) search(ctx context.Context, in input) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	answer.Site = s.publicURL
 	results := make([]searchResult, 0, len(answer.Notes))
 	for i := range answer.Notes {
 		note := &answer.Notes[i]

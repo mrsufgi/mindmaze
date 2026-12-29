@@ -2,8 +2,8 @@
  * Two people use the real claude-mem client against this server and the real sync service, behind one address
  * as a reverse proxy gives them. Runs inside the `contract` image (contract.sh).
  */
-import { randomBytes } from 'node:crypto';
-import { appendFileSync, mkdtempSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +14,10 @@ const { CloudSync } = await import(`${SRC}/services/sync/CloudSync.ts`);
 const { SyncApply } = await import(`${SRC}/services/sync/SyncApply.ts`);
 const { SyncClient } = await import(`${SRC}/services/sync/SyncClient.ts`);
 const { emitRemapProject } = await import(`${SRC}/services/sync/remap-outbox.ts`);
+const { MediaCloudClient, MediaCloudReplicaResolver, MediaCloudSync } = await import(
+	`${SRC}/services/media/cloud.ts`
+);
+const { MediaStore } = await import(`${SRC}/services/media/store.ts`);
 const tb = await import(`${SRC}/shared/teambrain.ts`);
 const install = await import(`${SRC}/npx-cli/commands/install.ts`);
 
@@ -153,6 +157,7 @@ function openDevice(name, ready) {
 			store.db.close();
 		},
 		connection,
+		media: new MediaStore(store.db, dir),
 		note,
 		observe,
 		push,
@@ -675,6 +680,91 @@ check(
 	briefing.includes('[decision] Shelves are oak') && !briefing.includes('Oak smells of rain'),
 	"a session's decision stands for it in the brief, not its latest note",
 	briefing,
+);
+
+// The client's own upload job sends a picture, and its job for a second device gets it back.
+const pictureId = crypto.randomUUID();
+const webp = Buffer.from('UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==', 'base64');
+const copy = {
+	byteLength: webp.length,
+	height: 1,
+	mimeType: 'image/webp',
+	sha256: createHash('sha256').update(webp).digest('hex'),
+	width: 1,
+};
+mkdirSync(join(ada.media.root, pictureId), { recursive: true });
+for (const name of ['viewer', 'llm']) writeFileSync(join(ada.media.root, pictureId, `${name}.webp`), webp);
+ada.store.db
+	.prepare(
+		`INSERT INTO media_attachments (id, replay_key, provenance, recipe, state, encoder_version, variants, created_at)
+		 VALUES (?, 'r', ?, 'screenshot-v1', 'ready', 'sharp-0.35.5/vips-8.18.7', ?, 1)`,
+	)
+	.run(
+		pictureId,
+		JSON.stringify({
+			attachment_id: pictureId,
+			event_identity: { id: 'e', kind: 'platform_event' },
+			platform: 'claude-code',
+			recipe: 'screenshot-v1',
+			source_index: 0,
+			source_pointer: '/a',
+			source_sha256: copy.sha256,
+			source_shape: 'claude_read_base64',
+			version: 1,
+		}),
+		JSON.stringify({ llm: copy, viewer: copy }),
+	);
+const mediaOf = (who) =>
+	new MediaCloudClient({ baseUrl: ORIGIN, token: who.connection.syncToken });
+const uploads = new MediaCloudSync(ada.store.db, ada.media, mediaOf(ada), {
+	uploadsEnabled: () => true,
+});
+const sent = await uploads.drain();
+check(sent.uploaded === 1, "the client's upload job sends a picture", sent);
+const pictured = ada.note('webapp', 'A cracked bowl', 'The picture shows the crack.');
+ada.store.db.prepare('UPDATE observations SET metadata = ? WHERE id = ?').run(
+	JSON.stringify({
+		cmem_media_v1: {
+			attachments: [{ id: pictureId, inspection: 'inspected', label: 'event1_image1' }],
+			version: 1,
+		},
+	}),
+	pictured,
+);
+await ada.push();
+const laptop = openDevice('ada-laptop', adaReady);
+await laptop.client.pullOnce({ force: true, timeoutMs: 20_000 });
+const expected = laptop.media.isUnresolvedReplica(pictureId);
+await new MediaCloudReplicaResolver(laptop.media, mediaOf(ada)).resolve(pictureId);
+check(
+	expected && webp.equals(await laptop.media.readVariant(pictureId, 'viewer')),
+	"a person's second device shows the picture",
+	laptop.media.getMetadata(pictureId),
+);
+laptop.close();
+const bowlId = (await searchText('cracked bowl')).match(/#(\d+) \S+ \[\w+\] A cracked bowl/)[1];
+const link = (await searchText(`note:${bowlId}`)).match(/picture: (\S+)/)?.[1];
+const follow = (headers) => fetch(link, { headers });
+const followed = await follow({ Authorization: `Bearer ${grace.connection.syncToken}` });
+check(
+	followed.status === 200 && webp.equals(Buffer.from(await followed.arrayBuffer())),
+	'a teammate opens the picture from the note',
+	{ link, status: followed.status },
+);
+const strangers = [
+	(await follow({})).status,
+	(await follow({ 'Tailscale-User-Login': 'ada@example.com' })).status,
+	(await mediaOf(grace).describe(pictureId)).kind,
+];
+check(strangers.join() === '401,401,final', 'nobody else does', strangers);
+ada.store.db
+	.prepare('INSERT INTO media_cloud_deletions (attachment_id, queued_at) VALUES (?, 1)')
+	.run(pictureId);
+const dropped = await uploads.drain();
+check(
+	dropped.deleted === 1 && (await teamDb('SELECT count(*) FROM picture')) === '0',
+	'deleting it on the machine deletes it here',
+	dropped,
 );
 
 // One page the sync service could send: a note that can never be stored must not hold up the ones after it.

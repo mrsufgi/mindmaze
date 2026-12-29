@@ -8,7 +8,7 @@ stores the notes they upload, shows teammates what the author chose to share, an
 | Question             | Choice                                                                                    |
 | -------------------- | ----------------------------------------------------------------------------------------- |
 | Language             | Go: one binary, `net/http`, `pgx`, Viper for settings, Zap for logs                       |
-| Storage              | One Postgres. Notes, words, vectors, members and sharing choices are all in it            |
+| Storage              | One Postgres. Notes, words, vectors, pictures, members and sharing choices are all in it  |
 | Search               | Words (BM25 in SQL) and meaning (`pgvector`), merged                                      |
 | Model                | One small embedding model, run on the CPU inside the server. No language model, no GPU    |
 | First client         | claude-mem, unchanged. mindmaze answers the calls its team client already makes           |
@@ -19,7 +19,7 @@ Not planned: a separate vector store, a search index of our own, a hosted servic
 ## Layout
 
 ```
-cmd/mindmaze/                 serve, invite, open, revoke, add, remove
+cmd/mindmaze/                 serve, invite, open, revoke, login, add, remove
 internal/config/              settings and the logger
 internal/domain/memory/       notes, people, sharing, how an answer reads. No database, no HTTP
 internal/gateway/postgres/    pgx, schema.sql, search.sql
@@ -50,6 +50,21 @@ MCP accepts a note with a project and title, and optional sender ID, text, type,
 The sender ID belongs to the authenticated member. Sent notes have document IDs starting with `sent:`,
 while synced notes start with `observation:`. A new sync epoch clears only synced notes and work entries.
 Sent notes go through the same save, vector and sharing rules. Leaving the last team clears both kinds.
+
+## Pictures
+
+A client uploads each picture once, on its own, before or after the notes that name it. So a note keeps the ids of its
+pictures in `detail`, nothing ties the two tables, and an opened note links only the pictures that arrived.
+
+- **Who opens one.** Its owner, and whoever can read a note of the owner's that names it. A note of someone else's that
+  names it opens nothing. When the note is taken back, becomes private or is deleted, the link stops working.
+- **Links hold no secret.** An agent repeats what it reads, so a signed link would end up in other notes. The proxy says
+  who opened it, or a token does.
+- **Kept as they come.** The client wants a whole picture and a small copy of at most 256 KB. The server makes no copies
+  and gives the same one for both. Of 2,960 pictures of four people, 3 were larger, and are refused.
+- **In Postgres.** Those pictures are 130 MB beside 4.8 GB of notes. One database means one backup and no other service
+  the server has to reach.
+- **After a new epoch** they stay: the log brings the notes back, and the client does not send a picture twice.
 
 ## Vectors
 
@@ -187,6 +202,7 @@ share       team, member, project, since           what a member shows a team, a
 4. Done: teams inside a company.
 5. Done: reading over MCP.
 6. Done: sending notes from another engine.
+7. Done: pictures.
 
 ## Rules
 

@@ -36,13 +36,15 @@ type Server struct {
 	team            memory.Team
 	publicURL       string
 	projectorSecret string
+	loginHeader     string
 	pairings        pairings
 	log             *zap.Logger
 }
 
-// New makes the server of a team. Whoever knows projectorSecret can write notes in anyone's name.
-func New(store *postgres.Store, team memory.Team, publicURL, projectorSecret string, log *zap.Logger) *Server {
-	return &Server{store: store, team: team, publicURL: publicURL, projectorSecret: projectorSecret, log: log}
+// New makes the server of a team. Whoever knows projectorSecret can write notes in anyone's name. Whoever can set
+// loginHeader can read as anyone, so the proxy in front must remove it from what it passes on.
+func New(store *postgres.Store, team memory.Team, publicURL, projectorSecret, loginHeader string, log *zap.Logger) *Server {
+	return &Server{store: store, team: team, publicURL: publicURL, projectorSecret: projectorSecret, loginHeader: loginHeader, log: log}
 }
 
 // Handler routes every call.
@@ -61,6 +63,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/teambrain/cli/leave", s.teamCall(oneTeam(s.leave)))
 	mux.Handle("POST /api/teambrain/cli/membership", s.teamCall(oneTeam(s.membership)))
 	mux.Handle("POST /api/teambrain/search", s.teamCall(s.search))
+	mux.Handle("POST /api/observation-media", s.reply(s.savePicture))
+	mux.Handle("GET /api/observation-media/{id}", s.reply(s.describePicture))
+	mux.Handle("GET /api/observation-media/{id}/{variant}", s.showPicture(s.ownPictureCopy))
+	mux.Handle("DELETE /api/observation-media/{id}", s.reply(s.deletePicture))
+	mux.Handle("GET "+memory.PicturePath+"{id}", s.showPicture(s.teamPicture))
 	return mux
 }
 
@@ -135,12 +142,19 @@ func read(r *http.Request, limit int64) ([]byte, error) {
 }
 
 func (s *Server) authenticate(r *http.Request) (memory.Member, error) {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	memberID := strings.TrimSpace(r.Header.Get("X-User-Id"))
-	if token = strings.TrimSpace(token); !ok || token == "" || memberID == "" || !utf8.ValidString(memberID) {
+	token, memberID := bearer(r), strings.TrimSpace(r.Header.Get("X-User-Id"))
+	if token == "" || memberID == "" || !utf8.ValidString(memberID) {
 		return memory.Member{}, memory.ErrUnauthorized
 	}
 	return s.store.Authenticate(r.Context(), memberID, token)
+}
+
+func bearer(r *http.Request) string {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(token)
 }
 
 // verify tells the sync service whose token it was given.

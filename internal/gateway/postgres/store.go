@@ -133,14 +133,14 @@ func lockMember(ctx context.Context, tx pgx.Tx, memberID string) error {
 }
 
 func deleteNotes(ctx context.Context, tx pgx.Tx, memberID string, syncedOnly bool) error {
-	observations := `DELETE FROM observation WHERE user_id = $1`
+	statements := []string{`DELETE FROM work_entry WHERE user_id = $1`}
 	if syncedOnly {
-		observations += " AND doc_id NOT LIKE 'sent:%'"
+		// The log brings the notes back. It has no pictures, and the client sends each of them once.
+		statements = append(statements, `DELETE FROM observation WHERE user_id = $1 AND doc_id NOT LIKE 'sent:%'`)
+	} else {
+		statements = append(statements, `DELETE FROM observation WHERE user_id = $1`, `DELETE FROM picture WHERE user_id = $1`)
 	}
-	for _, statement := range []string{
-		observations,
-		`DELETE FROM work_entry WHERE user_id = $1`,
-	} {
+	for _, statement := range statements {
 		if _, err := tx.Exec(ctx, statement, memberID); err != nil {
 			return fmt.Errorf("deleting the notes: %w", err)
 		}

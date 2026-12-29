@@ -106,7 +106,7 @@ func newHubWith(t *testing.T, model postgres.Model) *hub {
 	if _, err = store.Apply(ctx, memory.Page{MemberID: "dana", Epoch: "1", Through: 1, Changes: []memory.Change{{Seq: 1, SaveNote: &memory.Draft{DocID: "observation:a", Project: "pottery", Type: "decision", Title: "Glaze the bowl", Words: "Glaze the bowl", WrittenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}}}}); err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(delivery.New(store, zap.NewNop()))
+	server := httptest.NewServer(delivery.New(store, "https://memory.example", zap.NewNop()))
 	t.Cleanup(server.Close)
 	return &hub{store: store, db: db, url: server.URL, teamID: team.ID}
 }

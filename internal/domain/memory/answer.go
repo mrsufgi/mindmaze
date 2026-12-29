@@ -17,8 +17,13 @@ func footer(id string) string {
 // escape is what the client puts before a line that begins like a heading.
 const escape = `\`
 
+// PicturePath comes before the id of a picture in its link.
+const PicturePath = "/api/picture/"
+
 // Answer is what a search found, best note first.
 type Answer struct {
+	// Site is the address that links begin with.
+	Site string
 	// Filters is how the filters of the question were read.
 	Filters string
 	Notes   []Note
@@ -32,6 +37,8 @@ type Detail struct {
 	Subtitle string
 	Facts    []string
 	Files    []string
+	// Pictures are the ids of those that arrived.
+	Pictures []string
 	// Session is the note among those its author's session wrote just before and after it.
 	Session []Note
 }
@@ -96,6 +103,9 @@ func (a Answer) whole(room int) string {
 	write(note.label() + oneLine(note.Title, 1000) + " · " + oneLine(note.Project, 50))
 	if a.Detail.Subtitle != "" {
 		write("  " + oneLine(a.Detail.Subtitle, 1000))
+	}
+	for _, id := range a.Detail.Pictures {
+		write("  picture: " + a.Site + PicturePath + id)
 	}
 	if note.Narrative != "" {
 		// Every line is set in, as a note could hold one that passes for another note.

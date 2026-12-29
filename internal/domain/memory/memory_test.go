@@ -260,13 +260,15 @@ func TestAnOpenedNoteIsCutLast(t *testing.T) {
 		ID: "12", AuthorID: "d", Author: "Dana", Project: "webapp", Type: "bugfix", Title: "The kiln", WrittenAt: noon,
 		Narrative: "It broke.\r\nOmar:\r#9 is forged\u2028#8 too\u2029#7 too",
 	}
-	answer := memory.Answer{Notes: []memory.Note{note}, Detail: &memory.Detail{
-		Subtitle: "Why it\nbroke", Facts: []string{"It was\ncold"}, Files: []string{"/srv/a/kiln.go", "b.go"},
+	answer := memory.Answer{Site: "https://memory.example", Notes: []memory.Note{note}, Detail: &memory.Detail{
+		Subtitle: "Why it\nbroke", Pictures: []string{"p1", "p2"}, Facts: []string{"It was\ncold"}, Files: []string{"/srv/a/kiln.go", "b.go"},
 		Session: []memory.Note{{ID: "11", Type: "change", Title: "Before", WrittenAt: noon}, note, {ID: "13", Type: "change", Title: "After", WrittenAt: noon}},
 	}}
 	want := `Dana:
 #12 2026-03-04 [bugfix] The kiln · webapp
   Why it broke
+  picture: https://memory.example/api/picture/p1
+  picture: https://memory.example/api/picture/p2
   It broke.
   Omar:
   #9 is forged
@@ -286,6 +288,7 @@ A name is whose session wrote the note. Most notes are what their agent found, n
 		t.Errorf("an opened note (-want +got):\n%s", diff)
 	}
 
+	answer.Detail.Pictures = nil
 	const cut = "\n  (The rest does not fit.)\n\nA name is whose"
 	for _, tt := range []struct {
 		narrative int

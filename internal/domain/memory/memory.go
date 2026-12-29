@@ -72,9 +72,23 @@ type Draft struct {
 	Narrative  string
 	Facts      []string
 	// Files are the paths the author's session read or changed for the note.
-	Files     []string
+	Files []string
+	// Pictures are the ids of what the author's session looked at. Each arrives on its own, before the note or after it.
+	Pictures  []string
 	Words     string
 	WrittenAt time.Time
+}
+
+// Picture is what an author's session looked at, such as a screenshot.
+type Picture struct {
+	ID      string
+	OwnerID string
+	// Recipe and Encoder say how the client made WebP. It wants them back.
+	Recipe  string
+	Encoder string
+	Width   int
+	Height  int
+	WebP    []byte
 }
 
 // EntryDraft is one write to a work list as its author's client sends it.

@@ -173,8 +173,11 @@ func (s *Store) whole(ctx context.Context, teams []string, id int64) (memory.Ans
 		return memory.Answer{}, err
 	}
 	var detail memory.Detail
-	err = s.pool.QueryRow(ctx, `SELECT subtitle, facts, files FROM feed($2) JOIN detail ON note_id = id WHERE id = $1`, id, teams).
-		Scan((*zeronull.Text)(&detail.Subtitle), &detail.Facts, &detail.Files)
+	err = s.pool.QueryRow(ctx, `
+		SELECT subtitle, facts, files, ARRAY(SELECT p.id FROM unnest(pictures) WITH ORDINALITY AS had (id, place)
+			JOIN picture p USING (id) WHERE p.user_id = f.user_id ORDER BY place)
+		FROM feed($2) f JOIN detail ON note_id = f.id WHERE f.id = $1`, id, teams).
+		Scan((*zeronull.Text)(&detail.Subtitle), &detail.Facts, &detail.Files, &detail.Pictures)
 	// A note from before there were details has none.
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return memory.Answer{}, fmt.Errorf("reading the details of a note: %w", err)

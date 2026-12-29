@@ -4,6 +4,7 @@
 //	mindmaze invite <user-id> <display name> [owner]
 //	mindmaze open <user-id> [team]
 //	mindmaze revoke <user-id>
+//	mindmaze login <user-id> <name at the proxy>
 //	mindmaze add <team> <user-id>...
 //	mindmaze remove <team> <user-id>
 package main
@@ -30,7 +31,7 @@ import (
 )
 
 var errUsage = errors.New("usage: mindmaze serve | invite <user-id> <display name> [owner] | open <user-id> [team] | revoke <user-id>" +
-	" | add <team> <user-id>... | remove <team> <user-id>")
+	" | login <user-id> <name at the proxy> | add <team> <user-id>... | remove <team> <user-id>")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -85,6 +86,8 @@ func command(ctx context.Context, cfg *config.Config, store *postgres.Store, tea
 		return store.Add(ctx, args[1], args[2:])
 	case name == "remove" && len(args) == 3:
 		return store.Remove(ctx, args[1], args[2])
+	case name == "login" && len(args) == 3:
+		return store.SetLogin(ctx, args[1], args[2])
 	case name == "revoke" && len(args) == 2:
 		return store.Revoke(ctx, args[1])
 	}
@@ -124,8 +127,8 @@ func serve(ctx context.Context, cfg *config.Config, store *postgres.Store, team 
 		return fmt.Errorf("listening: %w", err)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", claudemem.New(store, team, cfg.PublicURL, cfg.ProjectorSecret, log).Handler())
-	reader := mcp.New(store, log)
+	mux.Handle("/", claudemem.New(store, team, cfg.PublicURL, cfg.ProjectorSecret, cfg.LoginHeader, log).Handler())
+	reader := mcp.New(store, cfg.PublicURL, log)
 	mux.Handle("/api/mcp", reader)
 	mux.Handle("/api/join", reader)
 	server := &http.Server{

@@ -51,6 +51,13 @@ type payload struct {
 	FilesModified []string       `json:"files_modified"`
 	ListName      string         `json:"list_name"`
 	Fields        map[string]any `json:"fields"`
+	Metadata      struct {
+		Media struct {
+			Attachments []struct {
+				ID string `json:"id"`
+			} `json:"attachments"`
+		} `json:"cmem_media_v1"`
+	} `json:"metadata"`
 }
 
 type mutation struct {
@@ -161,6 +168,10 @@ func toNote(op operation) (memory.Change, error) {
 		return memory.Change{}, err
 	}
 	sent := op.Payload
+	var pictures []string
+	for _, attached := range sent.Metadata.Media.Attachments {
+		pictures = append(pictures, attached.ID)
+	}
 	title := cmp.Or(sent.Title, sent.Subtitle, "(untitled)")
 	return memory.Change{SaveNote: &memory.Draft{
 		DocID:      op.ID,
@@ -173,6 +184,7 @@ func toNote(op operation) (memory.Change, error) {
 		Narrative:  sent.Narrative,
 		Facts:      sent.Facts,
 		Files:      memory.CleanFiles(slices.Concat(sent.FilesRead, sent.FilesModified)),
+		Pictures:   pictures,
 		Words:      memory.SearchWords(append([]string{title, sent.Subtitle, sent.Narrative}, sent.Facts...)...),
 		WrittenAt:  time.UnixMilli(sent.CreatedAt),
 	}}, nil

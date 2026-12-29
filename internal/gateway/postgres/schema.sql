@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS member (
   token_sha256 text UNIQUE
 );
 
+-- The name the member signs in to the proxy with, in lower case.
+ALTER TABLE member ADD COLUMN IF NOT EXISTS login text UNIQUE;
+
 CREATE TABLE IF NOT EXISTS invite (
   token_sha256 text PRIMARY KEY,
   user_id text NOT NULL REFERENCES member,
@@ -141,6 +144,23 @@ CREATE TABLE IF NOT EXISTS detail (
   names text[] GENERATED ALWAYS AS (file_names(files)) STORED
 );
 CREATE INDEX IF NOT EXISTS detail_names ON detail USING gin (names);
+ALTER TABLE detail ADD COLUMN IF NOT EXISTS pictures text[];
+CREATE INDEX IF NOT EXISTS detail_pictures ON detail USING gin (pictures) WHERE pictures IS NOT NULL;
+
+-- Holds the pictures of private notes too: show one only to its owner, or for a note of feed. A picture and the notes
+-- that name it arrive on their own, so no key ties them.
+CREATE TABLE IF NOT EXISTS picture (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES member,
+  recipe text NOT NULL,
+  encoder text NOT NULL,
+  width integer NOT NULL,
+  height integer NOT NULL,
+  webp bytea NOT NULL
+);
+-- WebP does not get smaller.
+ALTER TABLE picture ALTER webp SET STORAGE EXTERNAL;
+CREATE INDEX IF NOT EXISTS picture_member ON picture (user_id);
 
 -- One row per note that is not of a private type. It repeats the project and the time, so that a search passes over the
 -- notes its reader may not see before it picks the nearest ones. A search reads every row of the index, and the notes
