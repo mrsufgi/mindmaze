@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS invite (
   used_at timestamptz
 );
 
-ALTER TABLE team ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT clock_timestamp();
 CREATE UNIQUE INDEX IF NOT EXISTS team_name ON team (name);
 
 CREATE TABLE IF NOT EXISTS membership (
@@ -39,47 +38,6 @@ CREATE INDEX IF NOT EXISTS membership_user ON membership (user_id);
 CREATE OR REPLACE FUNCTION private_type(text) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   SELECT $1 LIKE ANY ('{%frustration%,%emotional_signal%,%sensitiv%}')
 $$;
-
--- Keep a formerly hidden note private, even if this hides older shared notes until backfill or open.
-DO $$
-BEGIN
-  IF EXISTS (SELECT FROM information_schema.columns WHERE table_schema = current_schema()
-      AND table_name = 'member' AND column_name = 'active') THEN
-    UPDATE observation SET created_at = now() WHERE created_at > now();
-    UPDATE work_entry SET created_at = now() WHERE created_at > now();
-    INSERT INTO membership SELECT (SELECT id FROM team ORDER BY created_at, id LIMIT 1), user_id FROM member WHERE active;
-    WITH hidden AS MATERIALIZED (
-      SELECT user_id, project_key, max(created_at) AS latest FROM (
-        SELECT user_id, project_key, created_at FROM observation WHERE shared_at IS NULL
-        UNION ALL
-        SELECT user_id, project_key, created_at FROM work_entry WHERE shared_at IS NULL
-      ) rows GROUP BY user_id, project_key
-    )
-    UPDATE share s SET since = greatest(s.since, (
-      SELECT max(latest) + interval '1 microsecond' FROM hidden
-      WHERE hidden.user_id = s.user_id AND s.project_key IN (hidden.project_key, '*')
-    ));
-    ALTER TABLE share ADD COLUMN team_id uuid;
-    UPDATE share SET team_id = (SELECT id FROM team ORDER BY created_at, id LIMIT 1);
-    ALTER TABLE share ALTER COLUMN team_id SET NOT NULL;
-    ALTER TABLE share DROP CONSTRAINT share_pkey, DROP CONSTRAINT share_user_id_fkey;
-    ALTER TABLE share ADD PRIMARY KEY (team_id, user_id, project_key);
-    ALTER TABLE share ADD FOREIGN KEY (team_id, user_id) REFERENCES membership ON DELETE CASCADE;
-    DROP FUNCTION IF EXISTS filtered(timestamptz, text[], text[]);
-    DROP VIEW IF EXISTS feed;
-    DROP VIEW IF EXISTS work_feed;
-    DROP TRIGGER IF EXISTS queue_vector ON observation;
-    DROP INDEX IF EXISTS observation_project_recent, observation_member_recent;
-    ALTER TABLE observation DROP COLUMN shared_at;
-    ALTER TABLE work_entry DROP COLUMN shared_at;
-    ALTER TABLE member DROP COLUMN active;
-    -- Filled again below, with the vectors it has. The new table takes the names of its indexes and constraints.
-    DROP INDEX IF EXISTS embedding_bits, embedding_waiting;
-    ALTER TABLE IF EXISTS embedding DROP CONSTRAINT embedding_pkey, DROP CONSTRAINT embedding_note_id_fkey,
-      ALTER note_id DROP NOT NULL, ALTER user_id DROP NOT NULL;
-    ALTER TABLE IF EXISTS embedding RENAME TO embedding_before_teams;
-  END IF;
-END $$;
 
 CREATE TABLE IF NOT EXISTS share (
   team_id uuid NOT NULL,
@@ -175,15 +133,6 @@ CREATE TABLE IF NOT EXISTS embedding (
   vector halfvec(384),
   bits bit(384) GENERATED ALWAYS AS (binary_quantize(vector)::bit(384)) STORED
 ) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_insert_scale_factor = 0.01);
-DO $$ BEGIN
-  IF to_regclass('embedding_before_teams') IS NOT NULL THEN
-    INSERT INTO embedding (note_id, user_id, project_key, created_at, vector)
-      SELECT o.id, o.user_id, o.project_key, o.created_at, e.vector
-      FROM observation o LEFT JOIN embedding_before_teams e ON e.note_id = o.id
-      WHERE NOT private_type(o.type);
-    DROP TABLE embedding_before_teams;
-  END IF;
-END $$;
 -- With created_at in the key the rows would be read out of the table's order, which makes a search a sixth slower.
 CREATE INDEX IF NOT EXISTS embedding_bits ON embedding (user_id, project_key) INCLUDE (created_at, note_id, bits)
   WHERE vector IS NOT NULL;
